@@ -118,10 +118,8 @@ impl Pool {
         for d in [root.clone(), root.join("objects"), root.join("vms"), root.join("tmp")] {
             fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
-        // clean temp leftovers in our dirs (non-destructive to committed data)
-        for d in [root.clone(), root.join("tmp")] {
-            fsutil::cleanup_tmp(&d);
-        }
+        // clean temp leftovers anywhere under the pool (objects/<aa>/, vms/<vmid>/, snapshots/, ...)
+        fsutil::cleanup_tmp_tree(&root);
         let mpath = root.join("manifest");
         let manifest = if mpath.is_file() {
             let s = fs::read_to_string(&mpath).map_err(|e| format!("{}: {e}", mpath.display()))?;

@@ -99,12 +99,14 @@ impl ObjectStore {
         let hash = hash_of(raw);
         let path = self.path_for(&hash);
         if path.is_file() {
-            // verify same length (collision alarm); header check only
-            let (stored_len, _) = read_header_existing(&path, &hash)?;
-            if stored_len != raw.len() as u64 {
-                return Err(ObjectError::Collision { hash, stored_len, new_len: raw.len() as u64 });
+            // verify same length (collision alarm); header check only.
+            // A corrupt/short file (e.g. crash between rename and flush) is simply rewritten.
+            if let Ok((stored_len, _)) = read_header_existing(&path, &hash) {
+                if stored_len != raw.len() as u64 {
+                    return Err(ObjectError::Collision { hash, stored_len, new_len: raw.len() as u64 });
+                }
+                return Ok(hash);
             }
-            return Ok(hash);
         }
         let dir = path.parent().unwrap();
         fs::create_dir_all(dir)?;
@@ -130,11 +132,13 @@ impl ObjectStore {
         let hash = hash_of(raw);
         let path = self.path_for(&hash);
         if path.is_file() {
-            let (stored_len, _) = read_header_existing(&path, &hash)?;
-            if stored_len != raw.len() as u64 {
-                return Err(ObjectError::Collision { hash, stored_len, new_len: raw.len() as u64 });
+            // corrupt/short leftover (crash between rename and flush) is rewritten in place
+            if let Ok((stored_len, _)) = read_header_existing(&path, &hash) {
+                if stored_len != raw.len() as u64 {
+                    return Err(ObjectError::Collision { hash, stored_len, new_len: raw.len() as u64 });
+                }
+                return Ok(hash);
             }
-            return Ok(hash);
         }
         let dir = path.parent().unwrap();
         fs::create_dir_all(dir)?;
@@ -327,6 +331,25 @@ mod tests {
         bytes[last] ^= 0xFF;
         fs::write(&p, &bytes).unwrap();
         assert!(matches!(s.get(&h), Err(ObjectError::Corrupt { .. })));
+        let _ = fs::remove_dir_all(s.root());
+    }
+
+    #[test]
+    fn corrupt_leftover_object_is_rewritten() {
+        let s = tmp_store("rewrite");
+        let data = b"chunk that survived a crash test".repeat(50);
+        let h = s.put(&data).unwrap();
+        // simulate a crash between rename and flush: file exists but is short/garbage
+        fs::write(s.path_for(&h), b"short").unwrap();
+        assert!(s.get(&h).is_err());
+        let h2 = s.put(&data).unwrap();
+        assert_eq!(h, h2);
+        assert_eq!(s.get(&h).unwrap(), data);
+        // same for the bulk writer path
+        fs::write(s.path_for(&h), b"garbage-not-an-object").unwrap();
+        let h3 = s.put_nosync(&data).unwrap();
+        assert_eq!(h, h3);
+        assert_eq!(s.get(&h).unwrap(), data);
         let _ = fs::remove_dir_all(s.root());
     }
 

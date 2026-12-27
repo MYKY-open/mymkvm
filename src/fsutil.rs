@@ -61,7 +61,26 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Remove `.*.tmp.<pid>` leftovers and explicit `.tmp` files in a directory tree (non-recursive).
+/// Recursive cleanup of `.*.tmp.*` leftovers (objects/<aa>/, vms/<vmid>/, snapshots/, ...).
+pub fn cleanup_tmp_tree(dir: &Path) {
+    cleanup_tmp_tree_depth(dir, 0);
+}
+
+fn cleanup_tmp_tree_depth(dir: &Path, depth: usize) {
+    if depth > 6 {
+        return;
+    }
+    cleanup_tmp(dir);
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            cleanup_tmp_tree_depth(&p, depth + 1);
+        }
+    }
+}
+
+/// Remove `.*.tmp.<pid>` leftovers and explicit `.tmp` files in one directory (non-recursive).
 pub fn cleanup_tmp(dir: &Path) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for e in rd.flatten() {
@@ -241,4 +260,20 @@ mod tests {
         drop(ex);
         let _ = fs::remove_dir_all(&d);
     }
+    #[test]
+    fn cleanup_tmp_tree_removes_nested_temp_files() {
+        let d = std::env::temp_dir().join(format!("mymkvm-cleanup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let nested = d.join("objects").join("ab");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join(".deadbeef.tmp.123.4"), b"x").unwrap();
+        fs::write(nested.join("keepme"), b"y").unwrap();
+        fs::write(d.join(".manifest.tmp.9"), b"z").unwrap();
+        cleanup_tmp_tree(&d);
+        assert!(!nested.join(".deadbeef.tmp.123.4").exists());
+        assert!(!d.join(".manifest.tmp.9").exists());
+        assert!(nested.join("keepme").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
 }
