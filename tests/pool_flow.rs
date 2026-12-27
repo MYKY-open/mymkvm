@@ -683,3 +683,42 @@ fn second_start_live_is_refused() {
     let l2 = pool.start_live("aaaa0009").unwrap();
     l2.stop();
 }
+
+/// Auto-GC: runs after fold when dead objects exceed the threshold and no VM holds the pool.
+#[test]
+fn auto_gc_respects_threshold_busy_and_disabled() {
+    use mymkvm::pool::AutoGcConfig;
+    let (p, pool) = setup("autogc");
+    let vm = "aaaa0010";
+    let _m = mkvm(&pool, vm, 32);
+    let live = pool.start_live(vm).unwrap();
+    let ld = live.disks[0].clone();
+    ld.write(0, &pattern(4 << 20, 1)).unwrap();
+    drop(ld);
+    live.stop();
+    pool.fold_vm(vm).unwrap();
+    // overwrite the same range with different content -> fold -> old objects become dead
+    let live = pool.start_live(vm).unwrap();
+    let ld = live.disks[0].clone();
+    ld.write(0, &pattern(4 << 20, 2)).unwrap();
+    drop(ld);
+    live.stop();
+    pool.fold_vm(vm).unwrap();
+    let st = pool.stats().unwrap();
+    assert!(st.dead_bytes > 1 << 20, "expected dead objects, got {}", st.dead_bytes);
+
+    // below threshold / disabled / pool busy -> skipped silently
+    assert!(pool.auto_gc_if_needed(&AutoGcConfig { auto_gc: true, threshold_mb: 100_000 }).unwrap().is_none());
+    assert!(pool.auto_gc_if_needed(&AutoGcConfig { auto_gc: false, threshold_mb: 1 }).unwrap().is_none());
+    let sh = mymkvm::fsutil::PoolLock::shared(&p.data).unwrap();
+    assert!(pool.auto_gc_if_needed(&AutoGcConfig { auto_gc: true, threshold_mb: 1 }).unwrap().is_none(), "must skip while a VM holds the shared lock");
+    drop(sh);
+
+    // idle + above threshold -> runs and sweeps
+    let g = pool
+        .auto_gc_if_needed(&AutoGcConfig { auto_gc: true, threshold_mb: 1 })
+        .unwrap()
+        .expect("auto-GC should run");
+    assert!(g.swept_objects > 0, "expected swept objects");
+    assert!(pool.stats().unwrap().dead_bytes < 1 << 20, "dead bytes should be gone");
+}

@@ -37,6 +37,45 @@ use std::path::{Path, PathBuf};
 pub const MANIFEST_VERSION: u32 = 1;
 /// NBD min/preferred block size advertised.
 pub const BLOCK_SIZE: u64 = 4096;
+/// Auto-GC settings (persisted in `data/state/autogc.toml`).
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+pub struct AutoGcConfig {
+    #[serde(default = "d_autogc_on")]
+    pub auto_gc: bool,
+    /// run GC when unreferenced (dead) objects exceed this many MiB
+    #[serde(default = "d_autogc_mb")]
+    pub threshold_mb: u64,
+}
+
+fn d_autogc_on() -> bool {
+    true
+}
+fn d_autogc_mb() -> u64 {
+    50
+}
+
+impl Default for AutoGcConfig {
+    fn default() -> Self {
+        AutoGcConfig { auto_gc: d_autogc_on(), threshold_mb: d_autogc_mb() }
+    }
+}
+
+pub fn auto_gc_path(paths: &Paths) -> PathBuf {
+    paths.state().join("autogc.toml")
+}
+
+pub fn load_auto_gc(paths: &Paths) -> AutoGcConfig {
+    std::fs::read_to_string(auto_gc_path(paths))
+        .ok()
+        .and_then(|s| vm::from_toml::<AutoGcConfig>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_auto_gc(paths: &Paths, cfg: &AutoGcConfig) -> Result<(), String> {
+    let s = vm::to_toml(cfg)?;
+    fsutil::atomic_write(&auto_gc_path(paths), s.as_bytes()).map_err(|e| e.to_string())
+}
+
 /// Dead-space thresholds for the "GC recommended" red indicator.
 pub const GC_RED_RATIO: f64 = 0.05;
 pub const GC_RED_BYTES: u64 = 1 << 30;
@@ -287,6 +326,26 @@ impl Pool {
     /// True while the VM has unfolded delta segments (crash leftovers / not yet folded).
     pub fn has_deltas(&self, vmid: &str, disk: usize) -> bool {
         !delta::list_segments(&self.vm_dir(vmid), disk).is_empty()
+    }
+
+    /// Auto-GC after a fold: if enabled, dead objects exceed the threshold and no VM holds the
+    /// pool (exclusive lock is free), run GC. Returns `None` when skipped (disabled / below
+    /// threshold / another VM is running).
+    pub fn auto_gc_if_needed(&self, cfg: &AutoGcConfig) -> Result<Option<gc::GcReport>, String> {
+        if !cfg.auto_gc {
+            return Ok(None);
+        }
+        let _lock = match fsutil::PoolLock::try_exclusive(&self.data_dir) {
+            Ok(l) => l,
+            Err(_) => return Ok(None), // a VM is still running (shared lock) or GC in progress
+        };
+        let st = self.stats()?;
+        let threshold = cfg.threshold_mb.saturating_mul(1024 * 1024);
+        if st.dead_bytes < threshold {
+            return Ok(None);
+        }
+        let g = self.gc_locked()?;
+        Ok(Some(g))
     }
 
     // ---------- stats ----------

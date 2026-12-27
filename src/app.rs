@@ -103,6 +103,7 @@ pub struct App {
     /// arch -> `qemu-system-<arch> -machine help` parsed list (lazy).
     machine_cache: HashMap<String, Vec<(String, String)>>,
     build_opts: BuildOptions,
+    autogc: crate::pool::AutoGcConfig,
     trim_busy: bool,
     usb_picker: bool,
     udev_busy: bool,
@@ -160,6 +161,7 @@ impl App {
         let preflight = preflight::run_checks(&paths, &arches_for_pre);
         let firmware_state = firmware::read_state(&paths);
         let build_opts = build::load_options(&paths);
+        let autogc = crate::pool::load_auto_gc(&paths);
         let show_preflight = !preflight::visible_warnings(&preflight, &prefs).is_empty();
 
         let app = App {
@@ -186,6 +188,7 @@ impl App {
             recipe,
             machine_cache: HashMap::new(),
             build_opts,
+            autogc,
             trim_busy: false,
             usb_picker: false,
             udev_busy: false,
@@ -400,15 +403,26 @@ impl App {
         let pool = self.pool.clone();
         let tx = self.tx.clone();
         let vmid2 = vmid.clone();
+        let agcfg = self.autogc.clone();
         thread::spawn(move || {
             let res = pool.fold_vm(&vmid2).map(|r| {
-                format!(
+                let mut m = format!(
                     "folded {} disk(s): {} records, {} new objects, {} rechunked",
                     r.disks.len(),
                     r.disks.iter().map(|d| d.records).sum::<u64>(),
                     r.new_objects,
                     fmt_bytes(r.bytes_rechunked)
-                )
+                );
+                match pool.auto_gc_if_needed(&agcfg) {
+                    Ok(Some(g)) => m.push_str(&format!(
+                        " · auto-GC swept {} objects ({})",
+                        g.swept_objects,
+                        fmt_bytes(g.swept_bytes)
+                    )),
+                    Ok(None) => {}
+                    Err(e) => m.push_str(&format!(" · auto-GC failed: {e}")),
+                }
+                m
             });
             let _ = tx.send(Ev::FoldDone { vmid: vmid2, res });
         });
@@ -1431,6 +1445,20 @@ impl App {
             if ui.button("Refresh stats").clicked() {
                 self.refresh_stats_async();
             }
+        });
+        ui.horizontal(|ui| {
+            let mut changed = false;
+            changed |= ui.checkbox(&mut self.autogc.auto_gc, "auto-GC after a VM stops & folds").changed();
+            if self.autogc.auto_gc {
+                ui.label("when dead >");
+                changed |= ui
+                    .add(egui::DragValue::new(&mut self.autogc.threshold_mb).range(1..=1 << 20).suffix(" MiB"))
+                    .changed();
+            }
+            if changed {
+                let _ = crate::pool::save_auto_gc(&self.paths, &self.autogc);
+            }
+            ui.small("skipped automatically while another VM is running");
         });
         ui.separator();
         ui.strong("Per-disk maps");

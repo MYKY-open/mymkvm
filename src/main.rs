@@ -324,12 +324,20 @@ fn cmd_start(paths: &Paths, rest: &[String]) -> i32 {
     live.stop();
     println!("mymkvm: {} exited (code {code}); folding deltas...", meta.name);
     match pool.fold_vm(&vmid) {
-        Ok(r) => println!(
-            "mymkvm: folded {} disk(s): {} new objects, {} rechunked",
-            r.disks.len(),
-            r.new_objects,
-            r.bytes_rechunked
-        ),
+        Ok(r) => {
+            println!(
+                "mymkvm: folded {} disk(s): {} new objects, {} rechunked",
+                r.disks.len(),
+                r.new_objects,
+                r.bytes_rechunked
+            );
+            let cfg = mymkvm::pool::load_auto_gc(paths);
+            match pool.auto_gc_if_needed(&cfg) {
+                Ok(Some(g)) => println!("mymkvm: auto-GC swept {} objects ({} bytes)", g.swept_objects, g.swept_bytes),
+                Ok(None) => {}
+                Err(e) => eprintln!("mymkvm: auto-GC failed: {e}"),
+            }
+        }
         Err(e) => {
             eprintln!("mymkvm: fold failed: {e}");
             return 1;

@@ -12,7 +12,7 @@ No root, no libvirt, no daemons — everything lives in one data directory next 
 - Content-addressed chunk pool (FastCDC 8K/64K/256K, BLAKE3 ids, zstd) shared by all VMs — cross-VM dedup, compression, per-VM extent maps
 - Live VM writes go to append-only delta logs; **fold** replays + re-chunks on VM stop (parallel object workers, single `syncfs` commit)
 - **Snapshots** (create / rollback / clone / delete), grow (instant) and shrink (full repack), raw/qcow2 **import/export**
-- Manual offline **GC** (mark & sweep) with dead-space indicator
+- Offline **GC** (mark & sweep) with dead-space indicator: manual button/CLI, plus **auto-GC** after a VM stops & folds (default: when dead objects > 50 MiB, configurable in the Pool tab; skipped automatically while another VM runs)
 - **Offline free-space trim** (host-side TRIM): works on stopped VMs without guest cooperation — reads the guest filesystem's own allocation bitmap (NTFS, ext2/3/4, FAT12/16/32, exFAT; whole-disk or inside MBR incl. logical / GPT partitions), zeroes the free ranges and folds; run GC to reclaim
 - Our own pipelined **NBD server** over a unix socket exposes pool disks to QEMU
 
