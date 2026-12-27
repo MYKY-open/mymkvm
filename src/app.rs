@@ -966,8 +966,31 @@ impl App {
 
                         ui.label("Firmware");
                         ui.horizontal(|ui| {
-                            ui.add_enabled(!running, egui::TextEdit::singleline(&mut d.firmware).hint_text("auto | ovmf | seabios | /path/blob.fd"));
-                            ui.small(firmware_hint(&d));
+                            let fw = d.firmware.trim().to_string();
+                            let preset = matches!(fw.as_str(), "" | "auto" | "seabios" | "bios" | "ovmf" | "uefi");
+                            ui.add_enabled_ui(!running, |ui| {
+                                if preset {
+                                    let sel = match fw.as_str() {
+                                        "seabios" | "bios" => "seabios (BIOS)",
+                                        "ovmf" | "uefi" => "ovmf (UEFI, edk2 pflash)",
+                                        _ => "auto",
+                                    };
+                                    egui::ComboBox::from_id_salt("fw_combo").selected_text(sel).show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut d.firmware, "auto".into(), "auto (SeaBIOS on x86 / edk2 on arm)");
+                                        ui.selectable_value(&mut d.firmware, "seabios".into(), "seabios (BIOS)");
+                                        ui.selectable_value(&mut d.firmware, "ovmf".into(), "ovmf (UEFI, edk2 pflash)");
+                                        if ui.selectable_value(&mut d.firmware, "/path/to/blob.fd".into(), "custom firmware blob path…").clicked() {
+                                            d.firmware = "/path/to/blob.fd".into();
+                                        }
+                                    });
+                                } else {
+                                    ui.add(egui::TextEdit::singleline(&mut d.firmware).desired_width(320.0).hint_text("custom firmware blob path (.fd)"));
+                                    if ui.button("use preset").clicked() {
+                                        d.firmware = "auto".into();
+                                    }
+                                }
+                            });
+                            ui.small(firmware_hint(&self.paths, &d));
                         });
                         ui.end_row();
 
@@ -1137,8 +1160,41 @@ impl App {
                         });
                         ui.end_row();
 
+                        ui.label("GPU");
+                        ui.horizontal(|ui| {
+                            ui.add_enabled_ui(!running, |ui| {
+                                egui::ComboBox::from_id_salt("gpu_combo")
+                                    .selected_text(gpu_label(&d.gpu))
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut d.gpu, "std".into(), "std VGA — works everywhere, best for Windows");
+                                        ui.selectable_value(&mut d.gpu, "virtio".into(), "virtio-gpu(-vga) — Linux drivers, faster 2D");
+                                        ui.selectable_value(&mut d.gpu, "virtio-gl".into(), "virtio-gpu-gl — virgl 3D (Linux + OpenGL)");
+                                        ui.selectable_value(&mut d.gpu, "vmware".into(), "VMware SVGA — needs guest driver");
+                                        ui.selectable_value(&mut d.gpu, "ramfb".into(), "ramfb — simple framebuffer");
+                                        ui.selectable_value(&mut d.gpu, "none".into(), "none — no display device");
+                                    });
+                            });
+                            if d.gpu == "virtio-gl" {
+                                ui.small("forces OpenGL display (gl=on)");
+                            }
+                        });
+                        ui.end_row();
+
                         ui.label("Display");
-                        ui.label("QEMU own SDL window (Wayland)");
+                        ui.horizontal(|ui| {
+                            ui.add_enabled_ui(!running, |ui| {
+                                egui::ComboBox::from_id_salt("display_combo")
+                                    .selected_text(display_label(&d.display))
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut d.display, "sdl".into(), "SDL window (Wayland)");
+                                        ui.selectable_value(&mut d.display, "sdl-gl".into(), "SDL window + OpenGL (virgl)");
+                                        ui.selectable_value(&mut d.display, "none".into(), "none (headless — use serial log)");
+                                    });
+                            });
+                            if d.display == "none" && !d.serial {
+                                ui.small("tick Serial console to see output");
+                            }
+                        });
                         ui.end_row();
 
                         ui.label("Audio");
@@ -1556,15 +1612,51 @@ fn disk_bus_label(s: &str) -> &'static str {
     }
 }
 
-fn firmware_hint(d: &VmMeta) -> String {
+fn firmware_hint(paths: &Paths, d: &VmMeta) -> String {
+    let fw_arch = match d.arch.as_str() {
+        "x86_64" | "i386" => "x86_64",
+        a => a,
+    };
+    let blobs = || firmware::code_fd(paths, fw_arch).is_file() && firmware::vars_fd(paths, fw_arch).is_file();
     match d.firmware.trim() {
         "" | "auto" => match d.arch.as_str() {
             "x86_64" | "i386" => "SeaBIOS (built-in)".into(),
-            a => format!("edk2 {} pflash", a),
+            a => {
+                if blobs() {
+                    format!("edk2 {a} pflash")
+                } else {
+                    format!("edk2 {a} pflash — blobs missing: press 'Fetch edk2 blobs'")
+                }
+            }
         },
-        "ovmf" | "uefi" => "edk2 pflash".into(),
-        "seabios" => "SeaBIOS".into(),
-        _ => "custom blob (-bios)".into(),
+        "ovmf" | "uefi" => {
+            if blobs() {
+                "UEFI: edk2 pflash + per-VM vars".into()
+            } else {
+                format!("UEFI: edk2 pflash — {fw_arch} blobs missing: press 'Fetch edk2 blobs'")
+            }
+        }
+        "seabios" | "bios" => "legacy BIOS (SeaBIOS)".into(),
+        _ => "custom firmware blob (-bios)".into(),
+    }
+}
+
+fn gpu_label(g: &str) -> &'static str {
+    match g.trim() {
+        "virtio" => "virtio-gpu",
+        "virtio-gl" => "virtio-gpu-gl (virgl 3D)",
+        "vmware" => "VMware SVGA",
+        "ramfb" => "ramfb",
+        "none" => "none (no GPU)",
+        _ => "std VGA",
+    }
+}
+
+fn display_label(d: &str) -> &'static str {
+    match d.trim() {
+        "sdl-gl" => "SDL window + OpenGL",
+        "none" => "none (headless)",
+        _ => "SDL window (Wayland)",
     }
 }
 

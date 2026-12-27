@@ -66,6 +66,12 @@ pub struct VmMeta {
     /// Pin vCPU threads one-per-physical-core (needs vcpus <= host physical cores).
     #[serde(default = "default_true")]
     pub pin_vcpus: bool,
+    /// Emulated GPU: "std" (VGA, default) | "virtio" | "virtio-gl" | "vmware" | "ramfb" | "none".
+    #[serde(default = "default_gpu")]
+    pub gpu: String,
+    /// Display output: "sdl" (default) | "sdl-gl" (OpenGL/virgl) | "none" (headless).
+    #[serde(default = "default_display")]
+    pub display: String,
     #[serde(default)]
     pub disks: Vec<DiskCfg>,
     /// ISO path attached as CD-ROM (no ISO library; plain path field).
@@ -97,6 +103,12 @@ fn default_disk_bus() -> String {
 fn default_nic_model() -> String {
     "virtio".into()
 }
+fn default_gpu() -> String {
+    "std".into()
+}
+fn default_display() -> String {
+    "sdl".into()
+}
 fn default_true() -> bool {
     true
 }
@@ -119,6 +131,8 @@ impl VmMeta {
             usb_hosts: Vec::new(),
             extra_args: Vec::new(),
             pin_vcpus: true,
+            gpu: default_gpu(),
+            display: default_display(),
             disks: vec![DiskCfg::pool(20480)],
             cdrom: None,
             boot_cdrom_first: false,

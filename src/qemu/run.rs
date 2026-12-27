@@ -210,12 +210,29 @@ pub fn build_argv(paths: &Paths, meta: &VmMeta, ctx: &RunCtx) -> Result<Vec<Stri
     a.extend(["-smp".to_string(), meta.vcpus.max(1).to_string()]);
     a.extend(["-m".to_string(), format!("{}M", meta.ram_mb.max(64))]);
 
-    // display: QEMU's own SDL window per VM
-    a.extend(["-display".to_string(), "sdl".into()]);
-    if pci {
-        a.extend(["-device".to_string(), "VGA".into()]);
-    } else {
-        a.extend(["-device".to_string(), "ramfb".into()]);
+    // display output + emulated GPU
+    let gpu = meta.gpu.trim();
+    let gl = meta.display.trim() == "sdl-gl" || gpu == "virtio-gl";
+    match meta.display.trim() {
+        "none" => a.extend(["-display".to_string(), "none".into()]),
+        _ => {
+            if gl {
+                a.extend(["-display".to_string(), "sdl,gl=on".into()]);
+            } else {
+                a.extend(["-display".to_string(), "sdl".into()]);
+            }
+        }
+    }
+    let gpu_dev: Option<&str> = match gpu {
+        "none" => None,
+        "virtio" => Some(if pci { "virtio-vga" } else { "virtio-gpu-device" }),
+        "virtio-gl" => Some(if pci { "virtio-vga-gl" } else { "virtio-gpu-gl-device" }),
+        "vmware" => Some(if pci { "vmware-svga" } else { "ramfb" }),
+        "ramfb" => Some("ramfb"),
+        _ => Some(if pci { "VGA" } else { "ramfb" }),
+    };
+    if let Some(dev) = gpu_dev {
+        a.extend(["-device".to_string(), dev.to_string()]);
     }
 
     // disks
@@ -504,6 +521,36 @@ mod tests {
         assert!(s.contains("virtio-blk-pci,drive=d0,bootindex=3"));
         assert!(s.contains("-accel tcg"));
         assert!(s.contains("-cpu max"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn gpu_and_display_modes() {
+        let (p, d) = paths("gpu");
+        let mut m = VmMeta::new_default("dd11ee22".into(), "g".into(), "x86_64".into());
+        let c = ctx(&p, &m.id, false);
+        // default: std VGA + SDL window
+        let s = build_argv(&p, &m, &c).unwrap().join(" ");
+        assert!(s.contains("-display sdl") && s.contains("-device VGA"), "{s}");
+        // virtio gpu, plain sdl (no gl)
+        m.gpu = "virtio".into();
+        let s = build_argv(&p, &m, &c).unwrap().join(" ");
+        assert!(s.contains("-device virtio-vga") && s.contains("-display sdl"));
+        assert!(!s.contains("gl=on"));
+        // virtio-gl forces OpenGL display
+        m.gpu = "virtio-gl".into();
+        let s = build_argv(&p, &m, &c).unwrap().join(" ");
+        assert!(s.contains("-device virtio-vga-gl") && s.contains("-display sdl,gl=on"), "{s}");
+        // vmware svga
+        m.gpu = "vmware".into();
+        let s = build_argv(&p, &m, &c).unwrap().join(" ");
+        assert!(s.contains("-device vmware-svga") && !s.contains("gl=on"), "{s}");
+        // headless: no display device, display none
+        m.gpu = "none".into();
+        m.display = "none".into();
+        let s = build_argv(&p, &m, &c).unwrap().join(" ");
+        assert!(s.contains("-display none"), "{s}");
+        assert!(!s.contains("-device VGA") && !s.contains("virtio-vga") && !s.contains("vmware-svga"), "{s}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

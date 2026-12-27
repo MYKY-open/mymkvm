@@ -17,7 +17,7 @@ No root, no libvirt, no daemons — everything lives in one data directory next 
 - Our own pipelined **NBD server** over a unix socket exposes pool disks to QEMU
 
 **VM management**
-- Per-VM: machine dropdown (from `qemu-system-<arch> -machine help`), CPU model, RAM, vCPUs with **pin to physical cores** (sched_setaffinity on the vCPU threads), firmware (`auto`/`seabios`/`ovmf`/custom), disks (pool or plain image), ISO + boot order
+- Per-VM: machine dropdown (from `qemu-system-<arch> -machine help`), CPU model, RAM, vCPUs with **pin to physical cores** (sched_setaffinity on the vCPU threads), **firmware dropdown** (`auto` / `seabios` BIOS / `ovmf` UEFI / custom blob, per-VM UEFI vars), **GPU dropdown** (std VGA, virtio-gpu, virtio-gpu-gl virgl 3D, VMware SVGA, ramfb, none), **display mode** (SDL window, SDL + OpenGL, headless), disks (pool or plain image), ISO + boot order
 - **Disk bus**: `virtio` (fast, needs guest drivers) or `sata` (AHCI/IDE — works out-of-the-box in Windows 7/10)
 - **NIC model**: `virtio-net`, `e1000e`, `e1000`, `rtl8139` (+ slirp hostfwd rules, stable MAC)
 - **USB passthrough** (`usb-host` on a USB3 controller) with a live host-device picker and one-click **udev rule** install (`uaccess`, via pkexec)
