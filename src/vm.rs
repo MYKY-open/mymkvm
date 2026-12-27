@@ -89,8 +89,8 @@ pub struct VmMeta {
     /// Serial console log to data/logs/<vmid>-serial.log (default off).
     #[serde(default)]
     pub serial: bool,
-    /// virtio-serial guest agent channel (default on; agent itself optional).
-    #[serde(default = "default_true")]
+    /// virtio-serial guest agent channel (default off; only useful with an agent in the guest).
+    #[serde(default)]
     pub guest_agent: bool,
 }
 
@@ -139,7 +139,7 @@ impl VmMeta {
             hostfwd: Vec::new(),
             audio: false,
             serial: false,
-            guest_agent: true,
+            guest_agent: false,
         }
     }
 }

@@ -1211,7 +1211,7 @@ impl App {
                         ui.end_row();
 
                         ui.label("Guest agent");
-                        ui.add_enabled(!running, egui::Checkbox::new(&mut d.guest_agent, "virtio-serial channel (agent optional)"));
+                        ui.add_enabled(!running, egui::Checkbox::new(&mut d.guest_agent, "virtio-serial channel (needs an agent in the guest)"));
                         ui.end_row();
                     });
                 }

@@ -463,7 +463,9 @@ mod tests {
         assert!(s.contains("hostfwd=tcp::2222-:22"));
         assert!(s.contains("virtio-net-pci,netdev=n0,mac=52:54:00:"));
         assert!(s.contains("-qmp unix:"));
-        assert!(s.contains("virtserialport,chardev=qga0,org.qemu.guest_agent.0") || s.contains("name=org.qemu.guest_agent.0"));
+        // guest agent channel is off by default
+        assert!(!s.contains("org.qemu.guest_agent.0"));
+        assert!(!s.contains("virtio-serial"));
         assert!(!s.contains("-audiodev"));
         assert!(!s.contains(" -serial "));
         assert!(!s.contains("pflash"));

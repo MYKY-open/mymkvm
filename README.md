@@ -21,7 +21,7 @@ No root, no libvirt, no daemons — everything lives in one data directory next 
 - **Disk bus**: `virtio` (fast, needs guest drivers) or `sata` (AHCI/IDE — works out-of-the-box in Windows 7/10)
 - **NIC model**: `virtio-net`, `e1000e`, `e1000`, `rtl8139` (+ slirp hostfwd rules, stable MAC)
 - **USB passthrough** (`usb-host` on a USB3 controller) with a live host-device picker and one-click **udev rule** install (`uaccess`, via pkexec)
-- Optional SDL audio, serial log file, virtio-serial guest-agent channel, raw extra QEMU args
+- Optional SDL audio, serial log file, virtio-serial guest-agent channel (off by default), raw extra QEMU args
 - QEMU child gets `PR_SET_PDEATHSIG` — no orphan VMs
 
 **QEMU build from source**
