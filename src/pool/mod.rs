@@ -1,0 +1,390 @@
+//! The pool ("logical superblock"): one shared content-addressed object store for all VMs,
+//! per-VM-per-disk extent maps, append-only delta logs, offline GC, manual snapshots.
+//!
+//! On-disk layout (under `data/pool/`):
+//! ```text
+//! manifest                  # pool id, cdc params, algo, generation
+//! objects/<aa>/<blake3hex>  # compressed chunk files (immutable)
+//! vms/<vmid>/meta           # VM config (TOML)
+//! vms/<vmid>/disk<N>.map    # extent map per disk
+//! vms/<vmid>/disk<N>.delta-<seq>.log
+//! vms/<vmid>/snapshots/<name>/{meta, disk<N>.map}
+//! ```
+
+pub mod cache;
+pub mod chunker;
+pub mod delta;
+pub mod fold;
+pub mod gc;
+pub mod img;
+pub mod map;
+pub mod nbd;
+pub mod object;
+pub mod snapshot;
+pub mod trim;
+
+use crate::fsutil;
+use crate::paths::Paths;
+use crate::vm::{self, DiskKind, VmMeta};
+use chunker::CdcParams;
+use map::DiskMap;
+use object::ObjectStore;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const MANIFEST_VERSION: u32 = 1;
+/// NBD min/preferred block size advertised.
+pub const BLOCK_SIZE: u64 = 4096;
+/// Dead-space thresholds for the "GC recommended" red indicator.
+pub const GC_RED_RATIO: f64 = 0.05;
+pub const GC_RED_BYTES: u64 = 1 << 30;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Manifest {
+    pub version: u32,
+    pub pool_id: String,
+    pub cdc: CdcParams,
+    /// Compression algo id name (objects carry their own algo id byte).
+    pub algo: String,
+    pub generation: u64,
+    pub created_unix: u64,
+}
+
+#[derive(Clone)]
+pub struct Pool {
+    pub data_dir: PathBuf,
+    pub root: PathBuf,
+    pub objects: ObjectStore,
+    pub manifest: Manifest,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PoolStats {
+    /// Sum of logical guest disk sizes (pool disks).
+    pub logical: u64,
+    /// Bytes in objects/ (compressed).
+    pub objects_bytes: u64,
+    /// Bytes in unfolded delta logs.
+    pub delta_bytes: u64,
+    /// physical = objects_bytes + delta_bytes
+    pub physical: u64,
+    /// Bytes of objects referenced by no live map / snapshot map.
+    pub dead_bytes: u64,
+    pub object_count: u64,
+    pub dead_count: u64,
+    pub vm_count: u64,
+    /// Uncompressed bytes of referenced objects (for the dedup+compression ratio).
+    pub live_raw_bytes: u64,
+}
+
+impl PoolStats {
+    /// dedup+compression saved vs raw logical data, e.g. 2.4 means 2.4x smaller.
+    pub fn ratio(&self) -> f64 {
+        if self.physical == 0 {
+            return 1.0;
+        }
+        self.logical as f64 / self.physical as f64
+    }
+    /// Should the GC indicator turn red?
+    pub fn gc_recommended(&self) -> bool {
+        self.dead_bytes > 0
+            && (self.dead_bytes as f64 > self.physical as f64 * GC_RED_RATIO || self.dead_bytes > GC_RED_BYTES)
+    }
+}
+
+pub fn now_unix() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+pub fn manifest_path_of(root: &Path) -> PathBuf {
+    root.join("manifest")
+}
+
+fn random_hex(n_bytes: usize) -> String {
+    use std::io::Read;
+    let mut b = vec![0u8; n_bytes];
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut b);
+    }
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+impl Pool {
+    /// Open the pool at `data_dir/pool`, initializing directories + manifest if absent.
+    pub fn open_or_init(data_dir: &Path) -> Result<Pool, String> {
+        let root = data_dir.join("pool");
+        for d in [root.clone(), root.join("objects"), root.join("vms"), root.join("tmp")] {
+            fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+        }
+        // clean temp leftovers in our dirs (non-destructive to committed data)
+        for d in [root.clone(), root.join("tmp")] {
+            fsutil::cleanup_tmp(&d);
+        }
+        let mpath = root.join("manifest");
+        let manifest = if mpath.is_file() {
+            let s = fs::read_to_string(&mpath).map_err(|e| format!("{}: {e}", mpath.display()))?;
+            vm::from_toml::<Manifest>(&s).map_err(|e| format!("bad pool manifest: {e}"))?
+        } else {
+            let m = Manifest {
+                version: MANIFEST_VERSION,
+                pool_id: random_hex(8),
+                cdc: CdcParams::default(),
+                algo: "zstd".into(),
+                generation: 0,
+                created_unix: now_unix(),
+            };
+            let s = vm::to_toml(&m)?;
+            fsutil::atomic_write(&mpath, s.as_bytes()).map_err(|e| e.to_string())?;
+            m
+        };
+        if manifest.version != MANIFEST_VERSION {
+            return Err(format!("unsupported pool manifest version {}", manifest.version));
+        }
+        manifest.cdc.validate()?;
+        let objects = ObjectStore::new(root.join("objects"));
+        Ok(Pool { data_dir: data_dir.to_path_buf(), root, objects, manifest })
+    }
+
+    pub fn from_paths(paths: &Paths) -> Result<Pool, String> {
+        Pool::open_or_init(&paths.data)
+    }
+
+    /// Reload manifest from disk (another handle may have bumped it), increment generation,
+    /// write atomically. Returns the new generation.
+    pub fn bump_generation(&self) -> Result<u64, String> {
+        let mpath = manifest_path_of(&self.root);
+        let mut m = if mpath.is_file() {
+            let s = fs::read_to_string(&mpath).map_err(|e| e.to_string())?;
+            vm::from_toml::<Manifest>(&s).map_err(|e| format!("bad pool manifest: {e}"))?
+        } else {
+            self.manifest.clone()
+        };
+        m.generation += 1;
+        let s = vm::to_toml(&m)?;
+        fsutil::atomic_write(&mpath, s.as_bytes()).map_err(|e| e.to_string())?;
+        Ok(m.generation)
+    }
+
+    pub fn write_manifest(&mut self) -> Result<(), String> {
+        let s = vm::to_toml(&self.manifest)?;
+        fsutil::atomic_write(&self.root.join("manifest"), s.as_bytes()).map_err(|e| e.to_string())
+    }
+
+    // ---------- VM dirs ----------
+
+    pub fn vms_dir(&self) -> PathBuf {
+        self.root.join("vms")
+    }
+
+    pub fn vm_dir(&self, vmid: &str) -> PathBuf {
+        self.vms_dir().join(vmid)
+    }
+
+    pub fn meta_path(&self, vmid: &str) -> PathBuf {
+        self.vm_dir(vmid).join("meta")
+    }
+
+    pub fn map_path(&self, vmid: &str, disk: usize) -> PathBuf {
+        self.vm_dir(vmid).join(format!("disk{disk}.map"))
+    }
+
+    pub fn snapshots_dir(&self, vmid: &str) -> PathBuf {
+        self.vm_dir(vmid).join("snapshots")
+    }
+
+    pub fn snapshot_dir(&self, vmid: &str, name: &str) -> PathBuf {
+        self.snapshots_dir(vmid).join(name)
+    }
+
+    // ---------- VM CRUD ----------
+
+    pub fn list_vms(&self) -> Result<Vec<VmMeta>, String> {
+        let mut out = Vec::new();
+        let rd = match fs::read_dir(self.vms_dir()) {
+            Ok(r) => r,
+            Err(_) => return Ok(out),
+        };
+        for de in rd.flatten() {
+            let mp = de.path().join("meta");
+            if mp.is_file() {
+                match vm::load_meta(&mp) {
+                    Ok(m) => out.push(m),
+                    Err(e) => eprintln!("mymkvm: skipping unreadable VM {}: {e}", de.path().display()),
+                }
+            }
+        }
+        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
+        Ok(out)
+    }
+
+    pub fn read_meta(&self, vmid: &str) -> Result<VmMeta, String> {
+        vm::load_meta(&self.meta_path(vmid))
+    }
+
+    pub fn save_meta(&self, meta: &VmMeta) -> Result<(), String> {
+        vm::save_meta(&self.meta_path(&meta.id), meta)
+    }
+
+    /// Create VM dir, write meta and initial (all-zero) maps for pool disks.
+    pub fn create_vm(&self, meta: &VmMeta) -> Result<(), String> {
+        if meta.id.is_empty() || !meta.id.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err("bad vm id".into());
+        }
+        if crate::vm::target_for_arch(&meta.arch).is_none() {
+            return Err(format!("unknown arch {}", meta.arch));
+        }
+        let dir = self.vm_dir(&meta.id);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        self.save_meta(meta)?;
+        for (i, d) in meta.disks.iter().enumerate() {
+            if d.kind == DiskKind::Pool {
+                let m = DiskMap::new(d.size_mb * 1024 * 1024);
+                m.write_file(&self.map_path(&meta.id, i))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete a VM dir entirely. Objects it referenced become dead until GC.
+    pub fn delete_vm(&self, vmid: &str) -> Result<(), String> {
+        let dir = self.vm_dir(vmid);
+        if !dir.is_dir() {
+            return Err(format!("no such VM {vmid}"));
+        }
+        fs::remove_dir_all(&dir).map_err(|e| format!("delete {}: {e}", dir.display()))?;
+        let _ = fsutil::sync_dir(&self.vms_dir());
+        Ok(())
+    }
+
+    // ---------- maps ----------
+
+    pub fn load_map(&self, vmid: &str, disk: usize) -> Result<DiskMap, String> {
+        DiskMap::read_file(&self.map_path(vmid, disk))
+    }
+
+    pub fn save_map(&self, vmid: &str, disk: usize, map: &DiskMap) -> Result<(), String> {
+        map.write_file(&self.map_path(vmid, disk))
+    }
+
+    /// Create an all-zero map for a disk if it does not exist yet (newly appended disk).
+    pub fn ensure_map(&self, vmid: &str, disk: usize, size: u64) -> Result<(), String> {
+        if !self.map_path(vmid, disk).exists() {
+            DiskMap::new(size).write_file(&self.map_path(vmid, disk))?;
+        }
+        Ok(())
+    }
+
+    /// Pool disk indices of a VM's config.
+    pub fn pool_disks(meta: &VmMeta) -> Vec<usize> {
+        meta.disks
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.kind == DiskKind::Pool)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// True while the VM has unfolded delta segments (crash leftovers / not yet folded).
+    pub fn has_deltas(&self, vmid: &str, disk: usize) -> bool {
+        !delta::list_segments(&self.vm_dir(vmid), disk).is_empty()
+    }
+
+    // ---------- stats ----------
+
+    /// Compute pool stats: referenced set from live maps + snapshot maps, object scan, delta sizes.
+    pub fn stats(&self) -> Result<PoolStats, String> {
+        let mut st = PoolStats::default();
+        let mut marked: HashSet<object::Hash> = HashSet::new();
+        let vms = self.list_vms()?;
+        st.vm_count = vms.len() as u64;
+        for m in &vms {
+            for i in Pool::pool_disks(m) {
+                if let Ok(map) = self.load_map(&m.id, i) {
+                    map.referenced_hashes(&mut marked);
+                    st.logical += map.size;
+                }
+                for (_, p) in delta::list_segments(&self.vm_dir(&m.id), i) {
+                    st.delta_bytes += fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                }
+            }
+            // snapshot maps
+            if let Ok(rd) = fs::read_dir(self.snapshots_dir(&m.id)) {
+                for de in rd.flatten() {
+                    // snapshot logical size is NOT added to logical (only current)
+                    if let Ok(files) = fs::read_dir(de.path()) {
+                        for fe in files.flatten() {
+                            let n = fe.file_name();
+                            let n = n.to_string_lossy();
+                            if n.starts_with("disk") && n.ends_with(".map") {
+                                if let Ok(map) = DiskMap::read_file(&fe.path()) {
+                                    map.referenced_hashes(&mut marked);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // scan objects
+        for (h, size) in self.objects.list() {
+            st.object_count += 1;
+            st.objects_bytes += size;
+            if !marked.contains(&h) {
+                st.dead_count += 1;
+                st.dead_bytes += size;
+            }
+        }
+        st.physical = st.objects_bytes + st.delta_bytes;
+        // live raw bytes (uncompressed) for ratio display: sum of extent lens
+        for m in &vms {
+            for i in Pool::pool_disks(m) {
+                if let Ok(map) = self.load_map(&m.id, i) {
+                    for e in &map.extents {
+                        st.live_raw_bytes += e.len;
+                    }
+                }
+            }
+        }
+        Ok(st)
+    }
+
+    /// Start serving one VM's pool disks over NBD on `data/run/<vmid>.nbd`.
+    /// Folds any leftover deltas first so reads see a clean base map.
+    pub fn start_live(&self, vmid: &str) -> Result<LiveVm, String> {
+        let meta = self.read_meta(vmid)?;
+        // stale deltas from a crash / earlier run: fold them into the map first
+        self.fold_vm(vmid)?;
+        let mut disks = Vec::new();
+        for d in Pool::pool_disks(&meta) {
+            let map = self.load_map(vmid, d)?;
+            let export = format!("disk{d}");
+            let ld = nbd::LiveDisk::new(export, d, map, self.objects.clone(), self.vm_dir(vmid))
+                .map_err(|e| format!("open live delta for disk{d}: {e}"))?;
+            disks.push(ld);
+        }
+        let socket = self.data_dir.join("run").join(format!("{vmid}.nbd"));
+        let server = nbd::NbdServer::start(socket.clone(), disks.clone()).map_err(|e| format!("nbd server: {e}"))?;
+        Ok(LiveVm { vmid: vmid.to_string(), socket, disks, server })
+    }
+}
+
+/// A running VM's live NBD service (one export per pool disk).
+pub struct LiveVm {
+    pub vmid: String,
+    pub socket: PathBuf,
+    pub disks: Vec<std::sync::Arc<nbd::LiveDisk>>,
+    pub server: nbd::NbdServer,
+}
+
+impl LiveVm {
+    pub fn stop(mut self) {
+        self.server.stop();
+    }
+    pub fn flush_all(&self) {
+        for d in &self.disks {
+            let _ = d.flush();
+        }
+    }
+}

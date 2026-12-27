@@ -1,0 +1,11 @@
+pub mod app;
+pub mod fsutil;
+pub mod guest_agent;
+pub mod net;
+pub mod paths;
+pub mod pool;
+pub mod preflight;
+pub mod qemu;
+pub mod qmp;
+pub mod usb;
+pub mod vm;

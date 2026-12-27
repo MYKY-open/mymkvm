@@ -1,0 +1,669 @@
+//! End-to-end pool integration tests: live writes -> fold -> GC, dedup, snapshots,
+//! grow/shrink repack, import/export, crash recovery, and real qemu-io NBD client checks.
+
+use mymkvm::paths::Paths;
+use mymkvm::pool::fold::ResizeOutcome;
+use mymkvm::pool::Pool;
+use mymkvm::vm::{DiskCfg, DiskKind, VmMeta};
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn setup(name: &str) -> (Paths, Pool) {
+    let d = std::env::temp_dir().join(format!("mymkvm-it-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    let p = Paths::from_data(&d);
+    p.create_all().unwrap();
+    let pool = Pool::open_or_init(&p.data).unwrap();
+    (p, pool)
+}
+
+fn mkvm(pool: &Pool, id: &str, size_mb: u64) -> VmMeta {
+    let mut m = VmMeta::new_default(id.into(), format!("vm-{id}"), "x86_64".into());
+    m.disks = vec![DiskCfg::pool(size_mb)];
+    pool.create_vm(&m).unwrap();
+    m
+}
+
+fn pattern(len: usize, seed: u8) -> Vec<u8> {
+    let mut x = (seed as u64) | 1;
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        for b in x.to_le_bytes() {
+            if out.len() < len {
+                out.push(b);
+            }
+        }
+    }
+    out
+}
+
+fn read_disk(pool: &Pool, vmid: &str, disk: usize, off: u64, len: usize) -> Vec<u8> {
+    let map = pool.load_map(vmid, disk).unwrap();
+    let mut buf = vec![0u8; len];
+    map.read(&pool.objects, off, &mut buf).unwrap();
+    buf
+}
+
+/// Drive live writes through a real NBD server + a minimal client, then stop, fold, verify.
+#[test]
+fn live_writes_fold_and_gc() {
+    let (_p, pool) = setup("live");
+    let _m = mkvm(&pool, "aaaa0001", 8);
+    let live = pool.start_live("aaaa0001").unwrap();
+    let sock = live.socket.clone();
+    // a tiny raw NBD write via qemu-io if available, else direct LiveDisk API
+    let ld = live.disks[0].clone();
+    ld.write(4096, &pattern(8192, 3)).unwrap();
+    ld.write(100_000, b"middle").unwrap();
+    ld.zero(5000, 100).unwrap();
+    // delta bytes exist on disk now
+    assert!(pool.has_deltas("aaaa0001", 0));
+    let st = pool.stats().unwrap();
+    assert!(st.delta_bytes > 0, "delta should hold live writes");
+    live.flush_all();
+    live.stop();
+
+    // fold
+    let rep = pool.fold_vm("aaaa0001").unwrap();
+    assert_eq!(rep.disks.len(), 1);
+    assert_eq!(rep.disks[0].records, 3);
+    assert!(!pool.has_deltas("aaaa0001", 0));
+    // verify content
+    let got = read_disk(&pool, "aaaa0001", 0, 4096, 8192);
+    let want = pattern(8192, 3);
+    assert_eq!(&got[..904], &want[..904], "prefix before zeroed range");
+    assert!(got[904..1004].iter().all(|&b| b == 0), "trimmed range zero");
+    assert_eq!(&got[1004..], &want[1004..], "suffix after zeroed range");
+    assert_eq!(read_disk(&pool, "aaaa0001", 0, 100_000, 6), b"middle");
+    // map size preserved
+    assert_eq!(pool.load_map("aaaa0001", 0).unwrap().size, 8 * 1024 * 1024);
+
+    // delete VM -> objects dead -> GC sweeps
+    let before = pool.stats().unwrap();
+    assert!(before.dead_bytes == 0);
+    pool.delete_vm("aaaa0001").unwrap();
+    let after_del = pool.stats().unwrap();
+    assert!(after_del.dead_bytes > 0);
+    assert!(after_del.gc_recommended());
+    let g = pool.gc().unwrap();
+    assert!(g.swept_objects > 0);
+    assert_eq!(g.swept_bytes, after_del.dead_bytes);
+    let post = pool.stats().unwrap();
+    assert_eq!(post.dead_bytes, 0);
+    assert_eq!(post.object_count, 0);
+    assert_eq!(post.physical, 0);
+    assert_eq!(pool.manifest.generation + 1, g.generation);
+    let _ = sock;
+}
+
+/// Cross-VM dedup: identical content in two VMs lands as one set of objects.
+#[test]
+fn cross_vm_dedup_and_shift_resync() {
+    let (_p, pool) = setup("dedup");
+    mkvm(&pool, "aaaa0010", 4);
+    mkvm(&pool, "aaaa0011", 4);
+    let data = pattern(3 * 1024 * 1024, 7);
+    // vm A: import data at offset 0
+    pool.import_raw_reader("aaaa0010", 0, &mut data.as_slice()).unwrap();
+    let objs_a = pool.stats().unwrap().object_count;
+    let bytes_a = pool.stats().unwrap().objects_bytes;
+    assert!(objs_a > 4);
+
+    // vm B: same data shifted by 12345 bytes (content-defined boundaries resync)
+    let mut shifted = vec![0xEEu8; 12345];
+    shifted.extend_from_slice(&data);
+    pool.import_raw_reader("aaaa0011", 0, &mut shifted.as_slice()).unwrap();
+    let st = pool.stats().unwrap();
+    // second import should add almost nothing (only the head chunk is new)
+    let added = st.object_count - objs_a;
+    assert!(added <= 2, "expected near-full dedup after shift, new objects={added}");
+    assert!(st.objects_bytes < bytes_a + 512 * 1024);
+    assert!(st.ratio() > 2.0, "dedup+zero-skip ratio too low: {}", st.ratio());
+}
+
+#[test]
+fn snapshots_create_rollback_clone_delete() {
+    let (_p, pool) = setup("snap");
+    mkvm(&pool, "bbbb0001", 4);
+    let data = pattern(1024 * 1024, 9);
+    pool.import_raw_reader("bbbb0001", 0, &mut data.as_slice()).unwrap();
+    let info = pool.snapshot_create("bbbb0001", "clean").unwrap();
+    assert_eq!(info.size, 4 * 1024 * 1024);
+    assert!(pool.snapshot_create("bbbb0001", "clean").is_err(), "duplicate name rejected");
+    assert!(pool.snapshot_create("bbbb0001", "../bad").is_err());
+
+    // overwrite disk content
+    let data2 = pattern(1024 * 1024, 42);
+    pool.import_raw_reader("bbbb0001", 0, &mut data2.as_slice()).unwrap();
+    assert_eq!(read_disk(&pool, "bbbb0001", 0, 0, 100), data2[..100].to_vec());
+
+    // snapshot pins old objects through GC
+    let g = pool.gc().unwrap();
+    assert!(g.kept_objects > 0);
+    // still untouched after GC
+    assert_eq!(read_disk(&pool, "bbbb0001", 0, 0, 100), data2[..100].to_vec());
+
+    // rollback restores original
+    pool.snapshot_rollback("bbbb0001", "clean").unwrap();
+    assert_eq!(read_disk(&pool, "bbbb0001", 0, 0, 100), data[..100].to_vec());
+
+    // clone into a new VM
+    let clone = pool.snapshot_clone("bbbb0001", "clean", "bbbb0002", "clone-vm").unwrap();
+    assert_eq!(clone.id, "bbbb0002");
+    assert_eq!(clone.name, "clone-vm");
+    assert_eq!(read_disk(&pool, "bbbb0002", 0, 0, 100), data[..100].to_vec());
+
+    // overwrite the original again so only snapshot+clone pin the old data
+    pool.import_raw_reader("bbbb0001", 0, &mut data2.as_slice()).unwrap();
+    // deleting the clone leaves the snapshot pinning the old objects
+    pool.delete_vm("bbbb0002").unwrap();
+    let before = pool.stats().unwrap();
+    assert!(before.dead_bytes == 0, "snapshot still pins old data");
+    // delete snapshot -> old objects become dead -> GC sweeps them
+    pool.snapshot_delete("bbbb0001", "clean").unwrap();
+    let after = pool.stats().unwrap();
+    assert!(after.dead_bytes > before.dead_bytes, "snapshot deletion should unpin objects");
+    pool.gc().unwrap();
+    assert_eq!(pool.stats().unwrap().dead_bytes, 0);
+    // current content is still data2
+    assert_eq!(read_disk(&pool, "bbbb0001", 0, 0, 100), data2[..100].to_vec());
+
+    let list = pool.snapshot_list("bbbb0001");
+    assert!(list.is_empty());
+}
+
+#[test]
+fn grow_and_shrink_full_repack() {
+    let (_p, pool) = setup("resize");
+    mkvm(&pool, "cccc0001", 4);
+    let head = pattern(1024 * 1024, 1);
+    pool.import_raw_reader("cccc0001", 0, &mut head.as_slice()).unwrap();
+
+    // grow 4 MiB -> 8 MiB (instant, zeros beyond)
+    let out = pool.resize_disk("cccc0001", 0, 8 * 1024 * 1024).unwrap();
+    assert_eq!(out, ResizeOutcome::Grown { from: 4 * 1024 * 1024, to: 8 * 1024 * 1024 });
+    assert!(read_disk(&pool, "cccc0001", 0, 6 * 1024 * 1024, 4096).iter().all(|&b| b == 0));
+    assert_eq!(read_disk(&pool, "cccc0001", 0, 0, 64), head[..64].to_vec());
+
+    // write data into the grown area
+    let tail = pattern(512 * 1024, 2);
+    let mut full = vec![0u8; 6 * 1024 * 1024];
+    full[..1024 * 1024].copy_from_slice(&head);
+    full[5 * 1024 * 1024..5 * 1024 * 1024 + tail.len()].copy_from_slice(&tail);
+    pool.import_raw_reader("cccc0001", 0, &mut full.as_slice()).unwrap();
+    // shrink back to 5.5 MiB: repacks [0, 5.5MiB)
+    let new_size = 5 * 1024 * 1024 + 512 * 1024;
+    let out = pool.resize_disk("cccc0001", 0, new_size).unwrap();
+    assert!(matches!(out, ResizeOutcome::Repacked { to, .. } if to == new_size));
+    let map = pool.load_map("cccc0001", 0).unwrap();
+    assert_eq!(map.size, new_size);
+    map.validate().unwrap();
+    assert_eq!(read_disk(&pool, "cccc0001", 0, 0, 64), head[..64].to_vec());
+    assert_eq!(read_disk(&pool, "cccc0001", 0, 5 * 1024 * 1024, 512 * 1024), tail);
+    // GC reclaims the dead objects from the repack
+    let before_gc = pool.stats().unwrap();
+    pool.gc().unwrap();
+    let after_gc = pool.stats().unwrap();
+    assert!(after_gc.dead_bytes == 0);
+    assert!(after_gc.physical <= before_gc.physical);
+}
+
+#[test]
+fn import_export_raw_and_qcow2() {
+    let (p, pool) = setup("io");
+    mkvm(&pool, "dddd0001", 4);
+    let data = pattern(2 * 1024 * 1024, 5);
+
+    // raw import via file
+    let src = p.images().join("src.raw");
+    fs::write(&src, &data).unwrap();
+    let qimg = mymkvm::pool::img::resolve_qemu_img(&p.data);
+    let rep = pool.import_disk("dddd0001", 0, &src, &qimg).unwrap();
+    assert_eq!(rep.size, data.len() as u64);
+    assert_eq!(read_disk(&pool, "dddd0001", 0, 0, 1024), data[..1024].to_vec());
+
+    // export raw
+    let out_raw = p.images().join("out.raw");
+    pool.export_disk("dddd0001", 0, &out_raw, false, &qimg).unwrap();
+    let back = fs::read(&out_raw).unwrap();
+    assert_eq!(back.len(), 4 * 1024 * 1024);
+    assert_eq!(&back[..data.len()], &data[..]);
+    assert!(back[data.len()..].iter().all(|&b| b == 0));
+
+    // qcow2 roundtrip (needs qemu-img on PATH)
+    if Command::new(&qimg).arg("--version").output().map(|o| o.status.success()).unwrap_or(false) {
+        let out_q = p.images().join("out.qcow2");
+        pool.export_disk("dddd0001", 0, &out_q, true, &qimg).unwrap();
+        assert!(out_q.is_file());
+        // import the qcow2 into a second VM
+        mkvm(&pool, "dddd0002", 4);
+        let r2 = pool.import_disk("dddd0002", 0, &out_q, &qimg).unwrap();
+        assert_eq!(r2.size, 4 * 1024 * 1024);
+        assert_eq!(read_disk(&pool, "dddd0002", 0, 0, 1024), data[..1024].to_vec());
+    }
+}
+
+#[test]
+fn gc_refuses_while_lock_held_and_crash_leftover_deltas_fold() {
+    let (p, pool) = setup("crash");
+    mkvm(&pool, "eeee0001", 4);
+    // simulate a crash: live writer writes, we never fold, server dies abruptly
+    let live = pool.start_live("eeee0001").unwrap();
+    live.disks[0].write(0, b"survives crash").unwrap();
+    live.flush_all();
+    // do NOT fold; just stop the server (simulates QEMU/mymkvm death)
+    live.stop();
+    assert!(pool.has_deltas("eeee0001", 0));
+
+    // next boot: start_live folds leftovers before serving
+    let live2 = pool.start_live("eeee0001").unwrap();
+    // read through live overlay -> base map
+    let cache = mymkvm::pool::cache::ChunkCache::new(1 << 20);
+    let mut buf = [0u8; 14];
+    live2.disks[0].read(0, &mut buf, &cache).unwrap();
+    assert_eq!(&buf, b"survives crash");
+    live2.stop();
+
+    // exclusive lock semantics: gc refuses while a shared lock is held
+    let sh = mymkvm::fsutil::PoolLock::shared(&p.data).unwrap();
+    assert!(pool.gc().is_err(), "gc must refuse while VM/shared lock active");
+    drop(sh);
+    pool.gc().unwrap();
+}
+
+/// Real QEMU's NBD client (qemu-io) against our hand-rolled server.
+#[test]
+fn qemu_io_speaks_our_nbd() {
+    if Command::new("qemu-io").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+        eprintln!("qemu-io not available, skipping");
+        return;
+    }
+    let (p, pool) = setup("qio");
+    mkvm(&pool, "ffff0001", 4);
+    let live = pool.start_live("ffff0001").unwrap();
+    let sock = live.socket.clone();
+    let url = format!("nbd+unix:///disk0?socket={}", sock.display());
+
+    // qemu-img sees the right virtual size
+    let info = Command::new("qemu-img").args(["info", "--output=json", &url]).output().unwrap();
+    assert!(info.status.success(), "qemu-img info failed: {}", String::from_utf8_lossy(&info.stderr));
+    let j: serde_json::Value = serde_json::from_slice(&info.stdout).unwrap();
+    assert_eq!(j["virtual-size"].as_u64().unwrap(), 4 * 1024 * 1024);
+
+    // qemu-io writes, reads back, flushes, discards
+    let out = Command::new("qemu-io")
+        .args([
+            "-f",
+            "raw",
+            &url,
+            "-c",
+            "write -P 0xab 0 1M",
+            "-c",
+            "read -P 0xab 0 1M",
+            "-c",
+            "write -P 0xcd 512k 4k",
+            "-c",
+            "read -P 0xcd 512k 4k",
+            "-c",
+            "flush",
+            "-c",
+            "discard 0 64k",
+            "-c",
+            "read -P 0 0 64k",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "qemu-io failed.\nstdout: {stdout}\nstderr: {stderr}");
+    assert!(stdout.contains("Pattern verification failed") == false, "pattern mismatch: {stdout}");
+    assert!(stdout.contains("read 1048576/1048576 bytes"), "read 1M expected:\n{stdout}");
+
+    live.stop();
+    let rep = pool.fold_vm("ffff0001").unwrap();
+    assert!(rep.new_objects > 0);
+    // folded content: 0..64k zeroed by discard, rest 0xab, 512k..516k 0xcd
+    let got = read_disk(&pool, "ffff0001", 0, 0, 1024 * 1024);
+    assert!(got[..65536].iter().all(|&b| b == 0), "discard range must be zero");
+    assert!(got[65536..512 * 1024].iter().all(|&b| b == 0xab));
+    assert!(got[512 * 1024..512 * 1024 + 4096].iter().all(|&b| b == 0xcd));
+    assert!(got[512 * 1024 + 4096..1024 * 1024].iter().all(|&b| b == 0xab));
+    // garbage beyond 1M is zero
+    assert!(read_disk(&pool, "ffff0001", 0, 1024 * 1024, 4096).iter().all(|&b| b == 0));
+
+    // export via qemu-img from NBD? (self-contained: just make sure pool is consistent)
+    pool.gc().unwrap();
+    assert_eq!(pool.stats().unwrap().dead_bytes, 0);
+    let _ = p;
+}
+
+/// Torn tail record (crash mid-write) is ignored; earlier records still fold.
+#[test]
+fn torn_delta_tail_is_tolerated() {
+    let (_p, pool) = setup("torn");
+    mkvm(&pool, "abcd0001", 4);
+    let live = pool.start_live("abcd0001").unwrap();
+    live.disks[0].write(0, b"good record").unwrap();
+    live.flush_all();
+    live.stop();
+    // append junk to the segment file
+    let seg = mymkvm::pool::delta::list_segments(&pool.vm_dir("abcd0001"), 0)[0].1.clone();
+    let mut f = fs::OpenOptions::new().append(true).open(&seg).unwrap();
+    use std::io::Write;
+    f.write_all(b"\x01\x02\x03partial-garbage").unwrap();
+    drop(f);
+    let rep = pool.fold_vm("abcd0001").unwrap();
+    assert!(rep.torn_bytes > 0);
+    assert_eq!(read_disk(&pool, "abcd0001", 0, 0, 11), b"good record".to_vec());
+}
+
+/// Multi-disk VM: independent maps + independent NBD exports.
+#[test]
+fn multi_disk_vm() {
+    let (_p, pool) = setup("multidisk");
+    let mut m = VmMeta::new_default("1234abcd".into(), "multi".into(), "x86_64".into());
+    m.disks = vec![DiskCfg::pool(2), DiskCfg::pool(3)];
+    pool.create_vm(&m).unwrap();
+    let live = pool.start_live("1234abcd").unwrap();
+    assert_eq!(live.disks.len(), 2);
+    assert_eq!(live.disks[0].export, "disk0");
+    assert_eq!(live.disks[1].export, "disk1");
+    assert_eq!(live.disks[0].size(), 2 * 1024 * 1024);
+    assert_eq!(live.disks[1].size(), 3 * 1024 * 1024);
+    live.disks[0].write(0, b"zero").unwrap();
+    live.disks[1].write(0, b"one!").unwrap();
+    live.stop();
+    pool.fold_vm("1234abcd").unwrap();
+    assert_eq!(read_disk(&pool, "1234abcd", 0, 0, 4), b"zero".to_vec());
+    assert_eq!(read_disk(&pool, "1234abcd", 1, 0, 4), b"one!".to_vec());
+    // export name lookup through the NBD LIST option is covered by qemu-io test
+}
+
+#[allow(dead_code)]
+fn _t(_: DiskKind, _: PathBuf) {}
+
+
+// ---------- offline host-side trim (NTFS / ext4 / FAT32 / exFAT / partitions) ----------
+
+fn have(tool: &str) -> bool {
+    Command::new(tool).arg("--help").output().is_ok()
+}
+
+fn tmp_path(name: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!("mymkvm-{name}-{}", std::process::id()));
+    let _ = fs::remove_file(&p);
+    p
+}
+
+/// Write a full disk image into a pool VM disk (through the live path) and fold it.
+fn pool_put_raw(pool: &Pool, vmid: &str, bytes: &[u8]) {
+    let live = pool.start_live(vmid).unwrap();
+    let ld = live.disks[0].clone();
+    for (i, chunk) in bytes.chunks(1 << 20).enumerate() {
+        ld.write((i << 20) as u64, chunk).unwrap();
+    }
+    drop(ld);
+    live.stop();
+    pool.fold_vm(vmid).unwrap();
+}
+
+/// Read the whole logical disk back out of the pool.
+fn pool_get_raw(pool: &Pool, vmid: &str) -> Vec<u8> {
+    let map = pool.load_map(vmid, 0).unwrap();
+    let mut buf = vec![0u8; map.size as usize];
+    map.read(&pool.objects, 0, &mut buf).unwrap();
+    buf
+}
+
+fn extent_bytes(pool: &Pool, vmid: &str) -> u64 {
+    pool.load_map(vmid, 0).unwrap().extents.iter().map(|e| e.len).sum()
+}
+
+/// Overwrite every block that `debugfs testb` reports as free with garbage, so the image looks
+/// like a disk that had old deleted data in its free space (independent of our own parser).
+fn ext4_fill_free_with_garbage(img: &PathBuf, block_size: usize, seed: u8) {
+    let size = fs::metadata(img).unwrap().len() as usize;
+    let nblocks = size / block_size;
+    let cmdfile = tmp_path("ext4-cmds.txt");
+    let mut cmds = String::new();
+    for b in 0..nblocks {
+        cmds.push_str(&format!("testb {b}\n"));
+    }
+    fs::write(&cmdfile, cmds).unwrap();
+    let out = Command::new("debugfs").arg("-f").arg(&cmdfile).arg(img).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut bytes = fs::read(img).unwrap();
+    let mut nfree = 0usize;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Block ") {
+            if rest.contains("not in use") {
+                if let Some(num) = rest.split_whitespace().next().and_then(|x| x.parse::<usize>().ok()) {
+                    if num < nblocks {
+                        let mut g = pattern(block_size, seed.wrapping_add(num as u8));
+                        // unique per block so the pool cannot dedup the garbage away
+                        g[..8].copy_from_slice(&(num as u64).to_le_bytes());
+                        bytes[num * block_size..(num + 1) * block_size].copy_from_slice(&g);
+                        nfree += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(nfree > nblocks / 2, "expected mostly-free ext4 image, got {nfree}/{nblocks}");
+    fs::write(img, &bytes).unwrap();
+    let _ = fs::remove_file(&cmdfile);
+}
+
+#[test]
+fn ntfs_offline_trim_zeroes_free_clusters() {
+    if !have("mkntfs") || !have("ntfscp") {
+        eprintln!("ntfsprogs missing, skipping");
+        return;
+    }
+    let (_p, pool) = setup("ntfstrim");
+    let vmid = "ffff0002";
+    let _m = mkvm(&pool, vmid, 64);
+    let img = tmp_path("ntfs.img");
+    let src = tmp_path("ntfs-src.bin");
+    // "used before" disk: garbage everywhere, then format over it (free clusters keep old bytes)
+    fs::write(&img, pattern(64 << 20, 11)).unwrap();
+    assert!(Command::new("mkntfs").args(["-F", "-Q", "-L", "t"]).arg(&img).status().unwrap().success());
+    let data = pattern(300 * 1024, 7);
+    fs::write(&src, &data).unwrap();
+    let out = Command::new("ntfscp").arg(&img).arg(&src).arg("hello.bin").output().unwrap();
+    assert!(out.status.success(), "ntfscp: {}", String::from_utf8_lossy(&out.stderr));
+    let img_bytes = fs::read(&img).unwrap();
+
+    pool_put_raw(&pool, vmid, &img_bytes);
+    let before = extent_bytes(&pool, vmid);
+    assert!(before > 60 << 20, "image should be stored, got {before}");
+
+    let rep = pool.trim_free_space(vmid, 0).unwrap();
+    assert!(rep.parts.iter().any(|(off, fs, fb)| *off == 0 && fs == "ntfs" && *fb > 40 << 20), "parts: {:?}", rep.parts);
+    assert!(rep.free_bytes > 40 << 20);
+    let after = extent_bytes(&pool, vmid);
+    assert!(after < 20 << 20, "trim should drop free-space extents: {after} bytes left");
+
+    let disk = pool_get_raw(&pool, vmid);
+    fs::write(&img, &disk).unwrap();
+    let cat = Command::new("ntfscat").arg(&img).arg("hello.bin").output().unwrap();
+    assert!(cat.status.success(), "ntfscat after trim: {}", String::from_utf8_lossy(&cat.stderr));
+    assert_eq!(cat.stdout, data, "hello.bin content changed by trim");
+    assert!(Command::new("ntfsls").arg(&img).output().unwrap().status.success());
+
+    let g = pool.gc().unwrap();
+    assert!(g.swept_objects > 0, "GC should sweep objects orphaned by the trim");
+    let _ = fs::remove_file(&img);
+    let _ = fs::remove_file(&src);
+}
+
+#[test]
+fn ext4_offline_trim_zeroes_free_blocks() {
+    if !have("mke2fs") || !have("debugfs") {
+        eprintln!("e2fsprogs missing, skipping");
+        return;
+    }
+    let (_p, pool) = setup("ext4trim");
+    let vmid = "ffff0003";
+    let _m = mkvm(&pool, vmid, 64);
+    let img = tmp_path("ext4.img");
+    let dir = tmp_path("ext4-dir");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let data = pattern(512 * 1024, 9);
+    fs::write(dir.join("big.bin"), &data).unwrap();
+    fs::write(&img, pattern(64 << 20, 23)).unwrap();
+    let st = Command::new("mke2fs").args(["-q", "-t", "ext4", "-F", "-b", "4096", "-d"]).arg(&dir).arg(&img).status().unwrap();
+    assert!(st.success(), "mke2fs failed");
+    // old deleted data in the free blocks (simulates a used-then-deleted disk)
+    ext4_fill_free_with_garbage(&img, 4096, 7);
+    let img_bytes = fs::read(&img).unwrap();
+
+    pool_put_raw(&pool, vmid, &img_bytes);
+    let before = extent_bytes(&pool, vmid);
+    assert!(before > 50 << 20, "garbage image should be stored, got {before}");
+    let rep = pool.trim_free_space(vmid, 0).unwrap();
+    assert!(rep.parts.iter().any(|(off, fs, fb)| *off == 0 && fs == "ext4" && *fb > 30 << 20), "parts: {:?}", rep.parts);
+    let after = extent_bytes(&pool, vmid);
+    assert!(after < before / 2, "ext4 trim should reclaim: {before} -> {after}");
+    assert!(after < 16 << 20, "only metadata+file should remain, got {after}");
+
+    let disk = pool_get_raw(&pool, vmid);
+    fs::write(&img, &disk).unwrap();
+    let out = Command::new("debugfs").args(["-R", "cat big.bin"]).arg(&img).output().unwrap();
+    assert!(out.status.success(), "debugfs cat: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.stdout, data, "ext4 file content changed by trim");
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_file(&img);
+}
+
+#[test]
+fn fat32_offline_trim_zeroes_free_clusters() {
+    if !have("mkfs.vfat") || !have("mcopy") {
+        eprintln!("dosfstools/mtools missing, skipping");
+        return;
+    }
+    let (_p, pool) = setup("fat32trim");
+    let vmid = "ffff0004";
+    let _m = mkvm(&pool, vmid, 64);
+    let img = tmp_path("fat32.img");
+    let src = tmp_path("fat-src.bin");
+    fs::write(&img, pattern(64 << 20, 29)).unwrap();
+    assert!(Command::new("mkfs.vfat").args(["-F", "32", "-n", "TEST"]).arg(&img).output().unwrap().status.success());
+    let data = pattern(128 * 1024, 5);
+    fs::write(&src, &data).unwrap();
+    let out = Command::new("mcopy").arg("-i").arg(&img).arg(&src).arg("::hello.bin").output().unwrap();
+    assert!(out.status.success(), "mcopy: {}", String::from_utf8_lossy(&out.stderr));
+    let img_bytes = fs::read(&img).unwrap();
+
+    pool_put_raw(&pool, vmid, &img_bytes);
+    let before = extent_bytes(&pool, vmid);
+    let rep = pool.trim_free_space(vmid, 0).unwrap();
+    assert!(rep.parts.iter().any(|(off, fs, fb)| *off == 0 && fs == "fat32" && *fb > 30 << 20), "parts: {:?}", rep.parts);
+    let after = extent_bytes(&pool, vmid);
+    assert!(after < before / 2, "fat32 trim should reclaim: {before} -> {after}");
+
+    let disk = pool_get_raw(&pool, vmid);
+    fs::write(&img, &disk).unwrap();
+    let got = tmp_path("fat-got.bin");
+    let out = Command::new("mcopy").arg("-i").arg(&img).arg("::hello.bin").arg(&got).output().unwrap();
+    assert!(out.status.success(), "mcopy out: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(fs::read(&got).unwrap(), data, "fat32 file content changed by trim");
+    assert!(Command::new("fsck.vfat").arg("-n").arg(&img).output().unwrap().status.success());
+    let _ = fs::remove_file(&img);
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&got);
+}
+
+#[test]
+fn exfat_offline_trim_zeroes_free_clusters() {
+    if !have("mkfs.exfat") {
+        eprintln!("exfatprogs missing, skipping");
+        return;
+    }
+    let (_p, pool) = setup("exfattrim");
+    let vmid = "ffff0005";
+    let _m = mkvm(&pool, vmid, 32);
+    let img = tmp_path("exfat.img");
+    fs::write(&img, pattern(32 << 20, 31)).unwrap();
+    let out = Command::new("mkfs.exfat").arg(&img).output().unwrap();
+    assert!(out.status.success(), "mkfs.exfat: {}", String::from_utf8_lossy(&out.stderr));
+    let img_bytes = fs::read(&img).unwrap();
+
+    pool_put_raw(&pool, vmid, &img_bytes);
+    let before = extent_bytes(&pool, vmid);
+    let rep = pool.trim_free_space(vmid, 0).unwrap();
+    assert!(rep.parts.iter().any(|(off, fs, fb)| *off == 0 && fs == "exfat" && *fb > 16 << 20), "parts: {:?}", rep.parts);
+    let after = extent_bytes(&pool, vmid);
+    assert!(after < before / 2, "exfat trim should reclaim: {before} -> {after}");
+
+    let disk = pool_get_raw(&pool, vmid);
+    fs::write(&img, &disk).unwrap();
+    if have("fsck.exfat") {
+        let c = Command::new("fsck.exfat").arg(&img).output().unwrap();
+        assert!(c.status.success(), "fsck.exfat after trim: {}", String::from_utf8_lossy(&c.stdout));
+    }
+    let _ = fs::remove_file(&img);
+}
+
+#[test]
+fn trim_inside_mbr_partition() {
+    if !have("mke2fs") || !have("debugfs") {
+        eprintln!("e2fsprogs missing, skipping");
+        return;
+    }
+    let (_p, pool) = setup("parttrim");
+    let vmid = "ffff0006";
+    let _m = mkvm(&pool, vmid, 48);
+    // 32 MiB ext4 filesystem image with one file
+    let fsimg = tmp_path("mbr-ext4.fs");
+    let dir = tmp_path("mbr-dir");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let data = pattern(256 * 1024, 3);
+    fs::write(dir.join("pf.bin"), &data).unwrap();
+    fs::write(&fsimg, pattern(32 << 20, 41)).unwrap();
+    assert!(Command::new("mke2fs")
+        .args(["-q", "-t", "ext4", "-F", "-b", "4096", "-d"])
+        .arg(&dir)
+        .arg(&fsimg)
+        .status()
+        .unwrap()
+        .success());
+    ext4_fill_free_with_garbage(&fsimg, 4096, 13);
+    let fs_bytes = fs::read(&fsimg).unwrap();
+    // compose a 48 MiB disk: MBR at 0, partition 1 type 0x83 at LBA 2048 (= 1 MiB)
+    let mut disk = vec![0u8; 48 << 20];
+    let part_off: usize = 2048 * 512;
+    disk[part_off..part_off + fs_bytes.len()].copy_from_slice(&fs_bytes);
+    disk[446 + 4] = 0x83;
+    disk[446 + 8..446 + 12].copy_from_slice(&(2048u32).to_le_bytes());
+    disk[446 + 12..446 + 16].copy_from_slice(&((fs_bytes.len() as u32) / 512).to_le_bytes());
+    disk[510] = 0x55;
+    disk[511] = 0xAA;
+
+    pool_put_raw(&pool, vmid, &disk);
+    let before = extent_bytes(&pool, vmid);
+    let rep = pool.trim_free_space(vmid, 0).unwrap();
+    assert!(
+        rep.parts.iter().any(|(off, fs, fb)| *off == (1 << 20) && fs == "ext4" && *fb > 16 << 20),
+        "parts: {:?}",
+        rep.parts
+    );
+    assert!(before > 24 << 20, "garbage fs image should be stored, got {before}");
+    let after = extent_bytes(&pool, vmid);
+    assert!(after < before / 2, "partition trim should reclaim: {before} -> {after}");
+    assert!(after < 12 << 20, "only metadata+file should remain, got {after}");
+
+    let got = pool_get_raw(&pool, vmid);
+    fs::write(&fsimg, &got[part_off..part_off + fs_bytes.len()]).unwrap();
+    let out = Command::new("debugfs").args(["-R", "cat pf.bin"]).arg(&fsimg).output().unwrap();
+    assert!(out.status.success(), "debugfs cat: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.stdout, data, "partitioned ext4 file content changed by trim");
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_file(&fsimg);
+}
