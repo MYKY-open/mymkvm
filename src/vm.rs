@@ -72,6 +72,10 @@ pub struct VmMeta {
     /// Display output: "sdl" (default) | "sdl-gl" (OpenGL/virgl) | "none" (headless).
     #[serde(default = "default_display")]
     pub display: String,
+    /// SDL window scaling: "fit" (default, QEMU behaviour) | "pixel" (1:1 centred, no scaling)
+    /// | "integer" (largest integer multiple that fits). Needs the patched QEMU build.
+    #[serde(default = "default_window_scale")]
+    pub window_scale: String,
     #[serde(default)]
     pub disks: Vec<DiskCfg>,
     /// ISO path attached as CD-ROM (no ISO library; plain path field).
@@ -109,6 +113,9 @@ fn default_gpu() -> String {
 fn default_display() -> String {
     "sdl".into()
 }
+fn default_window_scale() -> String {
+    "fit".into()
+}
 fn default_true() -> bool {
     true
 }
@@ -133,6 +140,7 @@ impl VmMeta {
             pin_vcpus: true,
             gpu: default_gpu(),
             display: default_display(),
+            window_scale: default_window_scale(),
             disks: vec![DiskCfg::pool(20480)],
             cdrom: None,
             boot_cdrom_first: false,

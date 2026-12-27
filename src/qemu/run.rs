@@ -399,6 +399,11 @@ pub fn build_argv(paths: &Paths, meta: &VmMeta, ctx: &RunCtx) -> Result<Vec<Stri
 
 /// Spawn QEMU with parent-death signal and Wayland SDL.
 pub fn spawn_qemu(argv: &[String]) -> Result<Child, String> {
+    spawn_qemu_with_env(argv, &[])
+}
+
+/// Same as [`spawn_qemu`] plus extra environment variables (e.g. MYMKVM_SDL_SCALE).
+pub fn spawn_qemu_with_env(argv: &[String], envs: &[(String, String)]) -> Result<Child, String> {
     if argv.is_empty() {
         return Err("empty argv".into());
     }
@@ -406,6 +411,9 @@ pub fn spawn_qemu(argv: &[String]) -> Result<Child, String> {
     cmd.args(&argv[1..]);
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         cmd.env("SDL_VIDEODRIVER", "wayland");
+    }
+    for (k, v) in envs {
+        cmd.env(k, v);
     }
     unsafe {
         cmd.pre_exec(|| {

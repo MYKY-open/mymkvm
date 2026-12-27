@@ -204,6 +204,63 @@ pub fn unpack(paths: &Paths, tarball: &Path, log: &dyn Fn(String)) -> Result<(),
     Ok(())
 }
 
+/// Apply our small SDL2 UI patch: destination-rect blit so the VM window can be
+/// pixel-perfect 1:1 or integer-scaled (`MYMKVM_SDL_SCALE=pixel|integer`; unset = QEMU's fit).
+/// Fail-safe: unrecognised source layout -> Ok(false), build continues unpatched (modes = fit).
+pub fn apply_sdl_scale_patch(src: &Path) -> Result<bool, String> {
+    let f = src.join("ui/sdl2-2d.c");
+    let Ok(mut s) = fs::read_to_string(&f) else { return Ok(false) };
+    if s.contains("MYMKVM_PATCH") {
+        return Ok(true);
+    }
+    let old_set = "    SDL_RenderSetLogicalSize(scon->real_renderer,\n                             surface_width(new_surface),\n                             surface_height(new_surface));";
+    let new_set = "    /* MYMKVM_PATCH: logical-size scaling disabled; sdl2_2d_update() computes the destination rect */";
+    let old_blit = "    SDL_RenderClear(scon->real_renderer);\n    SDL_RenderCopy(scon->real_renderer, scon->texture, NULL, NULL);";
+    let new_blit = r#"    {
+        /* MYMKVM_PATCH: scale modes via env MYMKVM_SDL_SCALE (pixel | integer | unset=fit) */
+        const char *mscale = g_getenv("MYMKVM_SDL_SCALE");
+        int sw = surface_width(surf);
+        int sh = surface_height(surf);
+        int ww = sw, wh = sh;
+        SDL_GetWindowSize(scon->real_window, &ww, &wh);
+        SDL_Rect dst;
+        if (mscale && strcmp(mscale, "pixel") == 0) {
+            dst.w = sw;
+            dst.h = sh;
+        } else if (mscale && strcmp(mscale, "integer") == 0) {
+            int kx = sw > 0 ? ww / sw : 1;
+            int ky = sh > 0 ? wh / sh : 1;
+            int k = kx < ky ? kx : ky;
+            if (k < 1) {
+                k = 1;
+            }
+            dst.w = sw * k;
+            dst.h = sh * k;
+        } else {
+            dst.w = ww;
+            dst.h = wh;
+            if (sw > 0 && sh > 0 && ww > 0 && wh > 0) {
+                double sx = (double)ww / (double)sw;
+                double sy = (double)wh / (double)sh;
+                double s = sx < sy ? sx : sy;
+                dst.w = (int)(sw * s + 0.5);
+                dst.h = (int)(sh * s + 0.5);
+            }
+        }
+        dst.x = (ww - dst.w) / 2;
+        dst.y = (wh - dst.h) / 2;
+        SDL_RenderClear(scon->real_renderer);
+        SDL_RenderCopy(scon->real_renderer, scon->texture, NULL, &dst);
+    }"#;
+    if !s.contains(old_set) || !s.contains(old_blit) {
+        return Ok(false);
+    }
+    s = s.replace(old_set, new_set);
+    s = s.replace(old_blit, new_blit);
+    fs::write(&f, s).map_err(|e| format!("write {}: {e}", f.display()))?;
+    Ok(true)
+}
+
 /// Full build: fetch, verify, unpack, configure, ninja, install. Returns the settled recipe
 /// (with pinned sha256 + configure flags) after writing it to `data/recipe.toml`.
 pub fn build_all(paths: &Paths, recipe_in: &Recipe, log: &dyn Fn(String)) -> Result<Recipe, String> {
@@ -216,6 +273,15 @@ pub fn build_all(paths: &Paths, recipe_in: &Recipe, log: &dyn Fn(String)) -> Res
     r.sha256 = sha;
     // 2. unpack
     unpack(paths, &tarball, &logf)?;
+
+    // 2b. SDL window-scale patch (pixel-perfect / integer scaling modes)
+    match apply_sdl_scale_patch(&paths.qemu_src()) {
+        Ok(true) => logf("applied SDL window-scale patch (pixel/integer modes)".into()),
+        Ok(false) => logf(
+            "note: SDL window-scale patch not applied (unknown QEMU source layout); window scale modes fall back to fit".into(),
+        ),
+        Err(e) => logf(format!("warning: SDL window-scale patch failed: {e}")),
+    }
 
     // 3. configure flags + recipe persisted once settled
     let prefix = paths.qemu_inst();
@@ -283,6 +349,29 @@ fn _keep(_: &Paths, _: &str) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sdl_scale_patch_applies_and_is_idempotent() {
+        let d = std::env::temp_dir().join(format!("mymkvm-sdlpatch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("ui")).unwrap();
+        let src = d.join("ui/sdl2-2d.c");
+        let orig = "void f(void) {\n    SDL_RenderSetLogicalSize(scon->real_renderer,\n                             surface_width(new_surface),\n                             surface_height(new_surface));\n}\nvoid g(void) {\n    SDL_RenderClear(scon->real_renderer);\n    SDL_RenderCopy(scon->real_renderer, scon->texture, NULL, NULL);\n    SDL_RenderPresent(scon->real_renderer);\n}\n";
+        fs::write(&src, orig).unwrap();
+        assert_eq!(apply_sdl_scale_patch(&d).unwrap(), true);
+        let patched = fs::read_to_string(&src).unwrap();
+        assert!(patched.contains("MYMKVM_PATCH"));
+        assert!(patched.contains("MYMKVM_SDL_SCALE"));
+        assert!(!patched.contains("SDL_RenderSetLogicalSize"));
+        // idempotent
+        assert_eq!(apply_sdl_scale_patch(&d).unwrap(), true);
+        assert_eq!(fs::read_to_string(&src).unwrap(), patched);
+        // unknown layout -> false, file untouched
+        fs::write(&src, "int x;\n").unwrap();
+        assert_eq!(apply_sdl_scale_patch(&d).unwrap(), false);
+        assert_eq!(fs::read_to_string(&src).unwrap(), "int x;\n");
+        let _ = fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn configure_flags_shape() {

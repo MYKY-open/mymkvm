@@ -288,6 +288,12 @@ impl App {
             Err(e) => return self.set_error(format!("cannot start VM: {e}")),
         };
         let pin = run::pin_plan(&meta);
+        let mut qenv: Vec<(String, String)> = Vec::new();
+        match meta.window_scale.trim() {
+            "pixel" => qenv.push(("MYMKVM_SDL_SCALE".into(), "pixel".into())),
+            "integer" => qenv.push(("MYMKVM_SDL_SCALE".into(), "integer".into())),
+            _ => {}
+        }
         let _ = fs::create_dir_all(self.paths.logs());
         let _ = fs::remove_file(&ctx.qmp_socket);
         let _ = fs::remove_file(&ctx.qga_socket);
@@ -314,7 +320,7 @@ impl App {
                     return;
                 }
             };
-            let mut child = match run::spawn_qemu(&argv) {
+            let mut child = match run::spawn_qemu_with_env(&argv, &qenv) {
                 Ok(c) => c,
                 Err(e) => {
                     live.stop();
@@ -1197,6 +1203,23 @@ impl App {
                         });
                         ui.end_row();
 
+                        ui.label("Window scale");
+                        ui.horizontal(|ui| {
+                            ui.add_enabled_ui(!running, |ui| {
+                                egui::ComboBox::from_id_salt("win_scale_combo")
+                                    .selected_text(window_scale_label(&d.window_scale))
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut d.window_scale, "fit".into(), "fit window (stretch / letterbox)");
+                                        ui.selectable_value(&mut d.window_scale, "pixel".into(), "pixel perfect 1:1 (centred, no scaling)");
+                                        ui.selectable_value(&mut d.window_scale, "integer".into(), "integer scaling (1x/2x/3x, centred)");
+                                    });
+                            });
+                            if d.window_scale != "fit" {
+                                ui.small("needs the patched QEMU (rebuilt automatically by Build/Update QEMU)");
+                            }
+                        });
+                        ui.end_row();
+
                         ui.label("Audio");
                         ui.add_enabled(!running, egui::Checkbox::new(&mut d.audio, "SDL audio (default off)"));
                         ui.end_row();
@@ -1649,6 +1672,14 @@ fn gpu_label(g: &str) -> &'static str {
         "ramfb" => "ramfb",
         "none" => "none (no GPU)",
         _ => "std VGA",
+    }
+}
+
+fn window_scale_label(w: &str) -> &'static str {
+    match w.trim() {
+        "pixel" => "pixel perfect 1:1",
+        "integer" => "integer scaling",
+        _ => "fit window",
     }
 }
 
