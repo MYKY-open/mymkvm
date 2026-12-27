@@ -352,6 +352,12 @@ impl Pool {
     /// Folds any leftover deltas first so reads see a clean base map.
     pub fn start_live(&self, vmid: &str) -> Result<LiveVm, String> {
         let meta = self.read_meta(vmid)?;
+        // one live instance per VM (GUI or CLI launcher): flock data/run/<vmid>.run.lock
+        let lock_path = self.data_dir.join("run").join(format!("{vmid}.run.lock"));
+        let run_lock = match try_vm_run_lock(&lock_path).map_err(|e| format!("vm run lock: {e}"))? {
+            Some(f) => f,
+            None => return Err(format!("VM {vmid} is already running (locked by another mymkvm)")),
+        };
         // stale deltas from a crash / earlier run: fold them into the map first
         self.fold_vm(vmid)?;
         let mut disks = Vec::new();
@@ -364,7 +370,27 @@ impl Pool {
         }
         let socket = self.data_dir.join("run").join(format!("{vmid}.nbd"));
         let server = nbd::NbdServer::start(socket.clone(), disks.clone()).map_err(|e| format!("nbd server: {e}"))?;
-        Ok(LiveVm { vmid: vmid.to_string(), socket, disks, server })
+        Ok(LiveVm { vmid: vmid.to_string(), socket, disks, server, _run_lock: Some(run_lock) })
+    }
+}
+
+/// Try to take an exclusive non-blocking flock on `path`; `None` when held elsewhere.
+fn try_vm_run_lock(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::unix::io::AsRawFd;
+    if let Some(d) = path.parent() {
+        fs::create_dir_all(d).ok();
+    }
+    let f = std::fs::OpenOptions::new().create(true).read(true).write(true).open(path)?;
+    let r = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if r == 0 {
+        Ok(Some(f))
+    } else {
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::WouldBlock {
+            Ok(None)
+        } else {
+            Err(e)
+        }
     }
 }
 
@@ -374,6 +400,8 @@ pub struct LiveVm {
     pub socket: PathBuf,
     pub disks: Vec<std::sync::Arc<nbd::LiveDisk>>,
     pub server: nbd::NbdServer,
+    /// held while the VM is live (released on drop/stop)
+    _run_lock: Option<std::fs::File>,
 }
 
 impl LiveVm {

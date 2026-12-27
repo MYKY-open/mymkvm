@@ -1,4 +1,5 @@
 pub mod app;
+pub mod desktop;
 pub mod fsutil;
 pub mod guest_agent;
 pub mod net;

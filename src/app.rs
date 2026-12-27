@@ -872,6 +872,18 @@ impl App {
                         self.set_error(e);
                     }
                 }
+                if ui
+                    .add(egui::Button::new("Create desktop shortcut"))
+                    .on_hover_text("writes a .desktop launcher (runs 'mymkvm start <id>') to the applications menu and your desktop")
+                    .clicked()
+                {
+                    if let Some(m) = self.draft.clone() {
+                        match crate::desktop::create_shortcut(&self.paths, &m) {
+                            Ok(msg) => self.msg(msg),
+                            Err(e) => self.set_error(format!("shortcut failed: {e}")),
+                        }
+                    }
+                }
                 if ui.add_enabled(!running, egui::Button::new("Delete VM")).clicked() {
                     self.confirm_delete = Some(vmid.clone());
                 }

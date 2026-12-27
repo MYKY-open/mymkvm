@@ -22,6 +22,7 @@ No root, no libvirt, no daemons — everything lives in one data directory next 
 - **NIC model**: `virtio-net`, `e1000e`, `e1000`, `rtl8139` (+ slirp hostfwd rules, stable MAC)
 - **USB passthrough** (`usb-host` on a USB3 controller) with a live host-device picker and one-click **udev rule** install (`uaccess`, via pkexec)
 - Optional SDL audio, serial log file, virtio-serial guest-agent channel (off by default), raw extra QEMU args
+- **Desktop shortcut generator**: writes `mymkvm-<id>.desktop` (runs `mymkvm --data-dir … start <id>`) to the applications menu and your desktop; one live instance per VM is enforced by a per-VM run lock
 - QEMU child gets `PR_SET_PDEATHSIG` — no orphan VMs
 
 **QEMU build from source**
@@ -100,6 +101,8 @@ mymkvm --data-dir DIR build-qemu [--ref latest|main] [--arches aarch64,x86_64]
 mymkvm --data-dir DIR fetch-firmware                     fetch pinned edk2 blobs
 mymkvm --data-dir DIR gc                                 offline GC (all VMs stopped)
 mymkvm --data-dir DIR list                               list VMs
+mymkvm --data-dir DIR start <vmid>                       boot a VM without the GUI (QEMU window only;
+                                                         blocks until exit, folds; SIGINT/SIGTERM = graceful stop)
 mymkvm --version | --help
 ```
 

@@ -37,7 +37,7 @@ fn main() {
             "--data-dir" => {
                 data_dir = args.next();
             }
-            "build-qemu" | "fetch-firmware" | "gc" | "list" if cmd.is_none() => {
+            "build-qemu" | "fetch-firmware" | "gc" | "list" | "start" if cmd.is_none() => {
                 cmd = Some(a);
             }
             _ => rest.push(a),
@@ -63,6 +63,7 @@ fn main() {
         Some("fetch-firmware") => cmd_fetch_firmware(&paths),
         Some("gc") => cmd_gc(&paths),
         Some("list") => cmd_list(&paths),
+        Some("start") => cmd_start(&paths, &rest),
         Some(_) => 2,
     };
     if code != 0 {
@@ -188,6 +189,153 @@ fn cmd_gc(paths: &Paths) -> i32 {
             1
         }
     }
+}
+
+static STOP_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_stop_signal(_sig: libc::c_int) {
+    STOP_FLAG.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// `mymkvm start <vmid>`: boot the VM headless of the GUI (QEMU opens its own window),
+/// wait for it, fold on exit. SIGINT/SIGTERM trigger a graceful guest shutdown.
+fn cmd_start(paths: &Paths, rest: &[String]) -> i32 {
+    let mut vmid: Option<String> = None;
+    for a in rest {
+        if a.starts_with('-') {
+            eprintln!("unknown option {a}");
+            return 2;
+        }
+        if vmid.is_none() {
+            vmid = Some(a.clone());
+        }
+    }
+    let Some(vmid) = vmid else {
+        eprintln!("usage: mymkvm [--data-dir DIR] start <vmid>");
+        return 2;
+    };
+    let pool = match Pool::open_or_init(&paths.data) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("mymkvm: pool open failed: {e}");
+            return 1;
+        }
+    };
+    let meta = match pool.read_meta(&vmid) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("mymkvm: {e}");
+            return 1;
+        }
+    };
+    let _lock = match mymkvm::fsutil::PoolLock::try_shared(&paths.data) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("mymkvm: pool lock: {e}");
+            return 1;
+        }
+    };
+    let ctx = mymkvm::qemu::run::RunCtx::for_vm(paths, &vmid);
+    let argv = match mymkvm::qemu::run::build_argv(paths, &meta, &ctx) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("mymkvm: cannot start VM: {e}");
+            return 1;
+        }
+    };
+    let _ = std::fs::create_dir_all(paths.logs());
+    let _ = std::fs::remove_file(&ctx.qmp_socket);
+    let _ = std::fs::remove_file(&ctx.qga_socket);
+    let live = match pool.start_live(&vmid) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("mymkvm: {e}");
+            return 1;
+        }
+    };
+    unsafe {
+        libc::signal(libc::SIGINT, on_stop_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, on_stop_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+    let pin = mymkvm::qemu::run::pin_plan(&meta);
+    let mut qenv: Vec<(String, String)> = Vec::new();
+    match meta.window_scale.trim() {
+        "pixel" => qenv.push(("MYMKVM_SDL_SCALE".into(), "pixel".into())),
+        "integer" => qenv.push(("MYMKVM_SDL_SCALE".into(), "integer".into())),
+        _ => {}
+    }
+    let mut child = match mymkvm::qemu::run::spawn_qemu_with_env(&argv, &qenv) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("mymkvm: {e}");
+            live.stop();
+            return 1;
+        }
+    };
+    if !pin.is_empty() {
+        mymkvm::qemu::run::pin_vcpu_threads(child.id() as i32, pin);
+    }
+    println!("mymkvm: {} ({}) running — close the QEMU window or send SIGINT/SIGTERM to stop", meta.name, vmid);
+    let mut stopping = false;
+    let code: i32 = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st.code().unwrap_or(-1),
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("mymkvm: wait failed: {e}");
+                break -1;
+            }
+        }
+        if STOP_FLAG.load(std::sync::atomic::Ordering::SeqCst) && !stopping {
+            stopping = true;
+            println!("mymkvm: stopping {}...", meta.name);
+            let qga = mymkvm::guest_agent::socket_path(&paths.data, &vmid);
+            let mut asked = false;
+            if meta.guest_agent && mymkvm::guest_agent::ping(&qga) && mymkvm::guest_agent::shutdown(&qga).is_ok() {
+                asked = true;
+            }
+            if !asked {
+                let _ = mymkvm::qmp::system_powerdown(&ctx.qmp_socket, std::time::Duration::from_secs(5));
+            }
+            let wait_for = |child: &mut std::process::Child, secs: u64| -> bool {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+                while std::time::Instant::now() < deadline {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        return true;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                false
+            };
+            if !wait_for(&mut child, 20) {
+                unsafe {
+                    libc::kill(child.id() as i32, libc::SIGTERM);
+                }
+                if !wait_for(&mut child, 5) {
+                    unsafe {
+                        libc::kill(child.id() as i32, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    live.stop();
+    println!("mymkvm: {} exited (code {code}); folding deltas...", meta.name);
+    match pool.fold_vm(&vmid) {
+        Ok(r) => println!(
+            "mymkvm: folded {} disk(s): {} new objects, {} rechunked",
+            r.disks.len(),
+            r.new_objects,
+            r.bytes_rechunked
+        ),
+        Err(e) => {
+            eprintln!("mymkvm: fold failed: {e}");
+            return 1;
+        }
+    }
+    0
 }
 
 fn cmd_list(paths: &Paths) -> i32 {

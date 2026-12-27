@@ -667,3 +667,19 @@ fn trim_inside_mbr_partition() {
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_file(&fsimg);
 }
+
+/// A VM can only have one live instance (GUI or CLI launcher): the run lock refuses the second.
+#[test]
+fn second_start_live_is_refused() {
+    let (_p, pool) = setup("runlock");
+    let _m = mkvm(&pool, "aaaa0009", 8);
+    let l1 = pool.start_live("aaaa0009").unwrap();
+    let e = match pool.start_live("aaaa0009") {
+        Ok(_) => panic!("second start_live must be refused"),
+        Err(e) => e,
+    };
+    assert!(e.contains("already running"), "unexpected error: {e}");
+    l1.stop();
+    let l2 = pool.start_live("aaaa0009").unwrap();
+    l2.stop();
+}
