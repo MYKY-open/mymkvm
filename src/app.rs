@@ -319,6 +319,7 @@ impl App {
         let _ = fs::create_dir_all(self.paths.logs());
         let _ = fs::remove_file(&ctx.qmp_socket);
         let _ = fs::remove_file(&ctx.qga_socket);
+        let qemu_log = self.paths.logs().join(format!("{vmid}-qemu.log"));
         let lock = match crate::fsutil::PoolLock::try_shared(&self.paths.data) {
             Ok(l) => l,
             Err(e) => return self.set_error(format!("pool lock: {e}")),
@@ -334,6 +335,7 @@ impl App {
         let vmid_s = vmid.to_string();
         let pid2 = pid.clone();
         let exited2 = exited.clone();
+        let qemu_log2 = qemu_log.clone();
         thread::spawn(move || {
             let live = match pool.start_live(&vmid_s) {
                 Ok(l) => l,
@@ -342,7 +344,7 @@ impl App {
                     return;
                 }
             };
-            let mut child = match run::spawn_qemu_with_env(&argv, &qenv) {
+            let mut child = match run::spawn_qemu_with_env_log(&argv, &qenv, Some(&qemu_log2)) {
                 Ok(c) => c,
                 Err(e) => {
                     live.stop();
@@ -410,7 +412,34 @@ impl App {
         });
     }
 
+    /// Last meaningful lines of QEMU's log (for a failed start / crash message).
+    fn qemu_error_tail(&self, vmid: &str) -> String {
+        let p = self.paths.logs().join(format!("{vmid}-qemu.log"));
+        let Ok(s) = fs::read_to_string(&p) else { return String::new() };
+        let lines: Vec<&str> = s
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.contains("terminating on signal"))
+            .collect();
+        let tail: Vec<&str> = lines.iter().rev().take(4).rev().cloned().collect();
+        let mut t = tail.join(" | ");
+        if t.len() > 500 {
+            t.truncate(500);
+            t.push_str("...");
+        }
+        t
+    }
+
     fn on_vm_exited(&mut self, vmid: String, code: i32) {
+        if code != 0 {
+            let tail = self.qemu_error_tail(&vmid);
+            let logp = self.paths.logs().join(format!("{vmid}-qemu.log"));
+            if tail.is_empty() {
+                self.set_error(format!("QEMU exited with code {code} (see {})", logp.display()));
+            } else {
+                self.set_error(format!("QEMU exited with code {code}: {tail}"));
+            }
+        }
         let (live, plock) = match self.runtimes.get_mut(&vmid) {
             Some(rt) => {
                 rt.state = VmState::Folding;
@@ -949,6 +978,17 @@ impl App {
                                 ui.small(format!("default: {def}"));
                             }
                         });
+                        if !d.machine.trim().is_empty() && !machines.is_empty() && !machines.iter().any(|(n, _)| n == d.machine.trim()) {
+                            ui.horizontal(|ui| {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(240, 200, 120),
+                                    format!("machine '{}' is not valid for {} — pick another or reset", d.machine.trim(), d.arch),
+                                );
+                                if ui.add_enabled(!running, egui::Button::new("use default")).clicked() {
+                                    d.machine.clear();
+                                }
+                            });
+                        }
                         ui.end_row();
 
                         ui.label("CPU model");

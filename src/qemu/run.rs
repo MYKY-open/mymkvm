@@ -440,6 +440,16 @@ pub fn spawn_qemu(argv: &[String]) -> Result<Child, String> {
 
 /// Same as [`spawn_qemu`] plus extra environment variables (e.g. MYMKVM_SDL_SCALE).
 pub fn spawn_qemu_with_env(argv: &[String], envs: &[(String, String)]) -> Result<Child, String> {
+    spawn_qemu_full(argv, envs, None)
+}
+
+/// Like [`spawn_qemu_with_env`], with QEMU's stdout+stderr redirected into `log` (GUI: so a
+/// failed start is visible in the app instead of vanishing into a hidden terminal).
+pub fn spawn_qemu_with_env_log(argv: &[String], envs: &[(String, String)], log: Option<&std::path::Path>) -> Result<Child, String> {
+    spawn_qemu_full(argv, envs, log)
+}
+
+fn spawn_qemu_full(argv: &[String], envs: &[(String, String)], log: Option<&std::path::Path>) -> Result<Child, String> {
     if argv.is_empty() {
         return Err("empty argv".into());
     }
@@ -450,6 +460,17 @@ pub fn spawn_qemu_with_env(argv: &[String], envs: &[(String, String)]) -> Result
     }
     for (k, v) in envs {
         cmd.env(k, v);
+    }
+    if let Some(lp) = log {
+        if let Some(dir) = lp.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(f) = std::fs::File::create(lp) {
+            if let Ok(f2) = f.try_clone() {
+                cmd.stdout(std::process::Stdio::from(f));
+                cmd.stderr(std::process::Stdio::from(f2));
+            }
+        }
     }
     unsafe {
         cmd.pre_exec(|| {

@@ -71,7 +71,25 @@ pub fn machine_types(paths: &Paths, arch: &str) -> Vec<(String, String)> {
             v.push((name, desc));
         }
     }
+    if arch == "aarch64" {
+        // qemu-system-aarch64 also lists ~90 32-bit ARM boards (integratorcp, cortex-A7/A9
+        // BMCs, ...) that cannot run an aarch64 guest; keep the 64-bit capable ones.
+        v.retain(|(name, _)| is_aarch64_capable_machine(name));
+    }
     v
+}
+
+/// 64-bit (aarch64) capable ARM machines: virt family, SBSA, Versal/ZynqMP, RPi 3/4, i.MX8, ...
+fn is_aarch64_capable_machine(name: &str) -> bool {
+    name.starts_with("virt")
+        || name == "sbsa-ref"
+        || name.starts_with("xlnx-")
+        || name.starts_with("amd-versal")
+        || name.starts_with("raspi3")
+        || name.starts_with("raspi4")
+        || name.starts_with("imx8")
+        || name.starts_with("ast2700")
+        || name.starts_with("npcm845")
 }
 
 /// Firmware search path for the built QEMU (pc-bios with SeaBIOS lives under inst/share/qemu).
@@ -86,4 +104,19 @@ pub fn exists(paths: &Paths, arch: &str) -> bool {
 #[allow(dead_code)]
 pub fn probe_path(p: &Path) -> bool {
     p.is_file()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_aarch64_capable_machine;
+
+    #[test]
+    fn aarch64_machine_filter_keeps_64bit_boards() {
+        for ok in ["virt", "virt-11.2", "virt-6.1", "sbsa-ref", "xlnx-zcu102", "xlnx-versal-virt", "amd-versal-virt", "raspi3b", "raspi4b", "imx8mm-evk", "ast2700-evb"] {
+            assert!(is_aarch64_capable_machine(ok), "{ok} should be kept for aarch64");
+        }
+        for bad in ["integratorcp", "versatilepb", "vexpress-a9", "realview-eb", "ast2600-evb", "mcimx7d-sabre", "raspi2b", "microbit", "none"] {
+            assert!(!is_aarch64_capable_machine(bad), "{bad} must be filtered out for aarch64");
+        }
+    }
 }
