@@ -65,10 +65,13 @@ fn smoke_arch(paths: &Paths, arch: &str) {
     }
     let st = child.wait().unwrap();
     eprintln!("[smoke] {arch}: qemu exited on SIGTERM ({st})");
-    live.stop();
-    let rep = pool.fold_vm(&id).unwrap();
-    eprintln!("[smoke] {arch}: fold ok ({} disks folded)", rep.disks.len());
+    live.stop(); // commits buffered block writes
+    eprintln!("[smoke] {arch}: live stop + commit ok");
+    let did = meta.disks.first().map(|d| d.disk.clone()).unwrap_or_default();
     pool.delete_vm(&id).unwrap();
+    if !did.is_empty() {
+        let _ = pool.delete_disk(&did);
+    }
     let _ = std::fs::remove_file(&ctx.serial_log);
     let _ = std::fs::remove_file(&ctx.qmp_socket);
     let _ = std::fs::remove_file(&ctx.qga_socket);

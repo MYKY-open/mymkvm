@@ -193,8 +193,7 @@ fn cmd_gc(paths: &Paths) -> i32 {
     match pool.gc() {
         Ok(g) => {
             println!(
-                "GC done: folded {} disk(s), swept {} objects ({} bytes), kept {} objects ({} bytes), generation {}",
-                g.fold.disks.len(),
+                "GC done: swept {} objects ({} bytes), kept {} objects ({} bytes), generation {}",
                 g.swept_objects,
                 g.swept_bytes,
                 g.kept_objects,
@@ -217,7 +216,7 @@ extern "C" fn on_stop_signal(_sig: libc::c_int) {
 }
 
 /// `mymkvm start <vmid>`: boot the VM headless of the GUI (QEMU opens its own window),
-/// wait for it, fold on exit. SIGINT/SIGTERM trigger a graceful guest shutdown.
+/// wait for it, commit buffered writes on exit. SIGINT/SIGTERM trigger a graceful guest shutdown.
 fn cmd_start(paths: &Paths, rest: &[String]) -> i32 {
     let mut vmid: Option<String> = None;
     for a in rest {
@@ -340,16 +339,11 @@ fn cmd_start(paths: &Paths, rest: &[String]) -> i32 {
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     };
-    live.stop();
-    println!("mymkvm: {} exited (code {code}); folding deltas...", meta.name);
-    match pool.fold_vm(&vmid) {
-        Ok(r) => {
-            println!(
-                "mymkvm: folded {} disk(s): {} new objects, {} rechunked",
-                r.disks.len(),
-                r.new_objects,
-                r.bytes_rechunked
-            );
+    drop(_lock);
+    println!("mymkvm: {} exited (code {code}); committing buffered block writes...", meta.name);
+    match live.stop_and_commit() {
+        Ok(n) => {
+            println!("mymkvm: committed {n} non-zero block(s)");
             let cfg = mymkvm::pool::load_auto_gc(paths);
             match pool.auto_gc_if_needed(&cfg) {
                 Ok(Some(g)) => println!("mymkvm: auto-GC swept {} objects ({} bytes)", g.swept_objects, g.swept_bytes),
@@ -358,7 +352,7 @@ fn cmd_start(paths: &Paths, rest: &[String]) -> i32 {
             }
         }
         Err(e) => {
-            eprintln!("mymkvm: fold failed: {e}");
+            eprintln!("mymkvm: commit failed: {e}");
             return 1;
         }
     }

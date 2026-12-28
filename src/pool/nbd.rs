@@ -1,14 +1,16 @@
 //! In-process NBD server: QEMU connects to `data/run/<vmid>.nbd` (unix socket) over the
 //! fixed-newstyle NBD protocol (hand-rolled, no external crate).
 //!
-//! Live writes append to the delta log + update the in-memory overlay (last write wins).
-//! Reads: delta overlay -> base map -> zero.
+//! Write-back compressed block pool: guest writes are absorbed in an in-RAM dirty buffer
+//! (bounded, default 256 MiB); commits (guest FLUSH in safe mode / debounce / stop / buffer
+//! full) zstd-compress each touched 64 KiB block into a content-addressed object (dedup:
+//! identical blocks are written once) and atomically rewrite the block map. Reads serve
+//! dirty blocks from RAM and committed blocks from objects (through the LRU block cache).
 
 use super::cache::ChunkCache;
-use super::delta::{self, DeltaWriter, Overlay};
-use super::map::{Backing, DiskMap};
+use super::map::{fetch_block, Backing, BlockMap, BLOCK_BYTES};
 use super::object::ObjectStore;
-use super::seg::SegStore;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -16,22 +18,24 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const MAX_XFER: u64 = 32 << 20;
-/// Shared decompressed-chunk cache per NBD connection (chunked mode reads).
+/// Shared decompressed-block cache per NBD connection (reads).
 const CHUNK_CACHE_BYTES: usize = 128 << 20;
-/// Debounced flush mode syncs at most this often.
+/// Default write-back buffer cap per disk (plaintext bytes); reaching it commits early.
+pub const DIRTY_CAP_BYTES: u64 = 256 << 20;
+/// Debounced flush mode commits at most this often.
 const FLUSH_DEBOUNCE: Duration = Duration::from_secs(5);
 
 /// How guest FLUSH requests are handled (see `VmMeta::disk_flush`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlushMode {
-    /// fdatasync on every guest flush (default, durable).
+    /// Commit dirty blocks + fsync on every guest flush (default, durable).
     Safe,
-    /// Acknowledge flushes without syncing — fast on slow USB, loses recent data on power loss.
+    /// Acknowledge flushes without committing — fast on slow USB, loses recent data on power loss.
     Lazy,
-    /// Sync at most every FLUSH_DEBOUNCE seconds.
+    /// Commit at most every FLUSH_DEBOUNCE seconds.
     Debounce,
 }
 
@@ -85,13 +89,13 @@ const EXPORT_FLAGS: u16 = 1 | 4 | 32 | 64 | 256;
 /// NBD_FLAG_HAS_FLAGS | READ_ONLY | SEND_FLUSH | CAN_MULTI_CONN
 const EXPORT_FLAGS_RO: u16 = 1 | 2 | 4 | 256;
 
-// ---------- live disk ----------
+// ---------- live disk (write-back block cache) ----------
 
 struct LiveState {
-    overlay: Overlay,
-    /// None for read-only attachments (no delta log is ever created).
-    writer: Option<DeltaWriter>,
-    cur_seg: usize,
+    map: BlockMap,
+    /// block idx -> Some(full plaintext block) | None (block zeroed in buffer)
+    dirty: BTreeMap<u64, Option<Vec<u8>>>,
+    dirty_bytes: u64,
 }
 
 pub struct LiveDisk {
@@ -99,88 +103,135 @@ pub struct LiveDisk {
     pub disk_idx: usize,
     /// Read-only export (shared read-only attachment): rejects writes/trim, advertises READ_ONLY.
     pub readonly: bool,
-    pub map: DiskMap,
+    map_path: PathBuf,
     store: ObjectStore,
-    segs: SegStore,
-    dir: PathBuf,
     flush_mode: FlushMode,
-    last_sync: Mutex<std::time::Instant>,
+    last_commit: Mutex<Instant>,
+    /// Write-back buffer cap (plaintext bytes); exceeding it commits synchronously.
+    pub dirty_cap: u64,
     state: RwLock<LiveState>,
 }
 
 impl LiveDisk {
-    /// Open a live delta segment for this disk and prepare the overlay.
-    pub fn new(
-        export: String,
-        disk_idx: usize,
-        map: DiskMap,
-        store: ObjectStore,
-        segs: SegStore,
-        flat: bool,
-        flush_mode: FlushMode,
-        vm_dir: PathBuf,
-    ) -> io::Result<Arc<LiveDisk>> {
-        Self::new_mode(export, disk_idx, map, store, segs, flat, flush_mode, vm_dir, false)
-    }
-
-    #[allow(clippy::too_many_arguments)]
+    /// Open a live disk over a committed block map; commits rewrite `map_path`.
     pub fn new_mode(
         export: String,
         disk_idx: usize,
-        map: DiskMap,
+        map: BlockMap,
+        map_path: PathBuf,
         store: ObjectStore,
-        segs: SegStore,
-        flat: bool,
         flush_mode: FlushMode,
-        vm_dir: PathBuf,
         readonly: bool,
     ) -> io::Result<Arc<LiveDisk>> {
-        if readonly {
-            // read-only attachment: never touch the delta dir
-            return Ok(Arc::new(LiveDisk {
-                export,
-                disk_idx,
-                readonly,
-                map,
-                store,
-                segs,
-                dir: vm_dir,
-                flush_mode,
-                last_sync: Mutex::new(std::time::Instant::now() - FLUSH_DEBOUNCE - Duration::from_secs(1)),
-                state: RwLock::new(LiveState { overlay: Overlay::new(), writer: None, cur_seg: 0 }),
-            }));
-        }
-        let w = DeltaWriter::create_with(&vm_dir, disk_idx, flat)?;
-        let f = w.file()?;
-        let mut overlay = Overlay::new();
-        overlay.files.push(f);
         Ok(Arc::new(LiveDisk {
             export,
             disk_idx,
             readonly,
-            map,
+            map_path,
             store,
-            segs,
-            dir: vm_dir,
             flush_mode,
-            // make sure the very first flush really syncs in debounce mode
-            last_sync: Mutex::new(std::time::Instant::now() - FLUSH_DEBOUNCE - Duration::from_secs(1)),
-            state: RwLock::new(LiveState { overlay, writer: Some(w), cur_seg: 0 }),
+            // make sure the first debounce flush really commits
+            last_commit: Mutex::new(Instant::now() - FLUSH_DEBOUNCE - Duration::from_secs(1)),
+            dirty_cap: DIRTY_CAP_BYTES,
+            state: RwLock::new(LiveState { map, dirty: BTreeMap::new(), dirty_bytes: 0 }),
         }))
     }
 
-    fn writable(st: &mut LiveState) -> Result<&mut DeltaWriter, String> {
-        st.writer.as_mut().ok_or_else(|| "disk is attached read-only".to_string())
+    pub fn new(
+        export: String,
+        disk_idx: usize,
+        map: BlockMap,
+        map_path: PathBuf,
+        store: ObjectStore,
+        flush_mode: FlushMode,
+    ) -> io::Result<Arc<LiveDisk>> {
+        Self::new_mode(export, disk_idx, map, map_path, store, flush_mode, false)
     }
 
     pub fn size(&self) -> u64 {
-        self.map.size
+        self.state.read().unwrap().map.size
+    }
+
+    pub fn dirty_bytes(&self) -> u64 {
+        self.state.read().unwrap().dirty_bytes
+    }
+
+    /// Pending (uncommitted) block count.
+    pub fn dirty_blocks(&self) -> usize {
+        self.state.read().unwrap().dirty.len()
+    }
+
+    fn set_dirty(st: &mut LiveState, idx: u64, val: Option<Vec<u8>>, blen: u64) {
+        let old = st.dirty.get(&idx).map(|v| v.as_ref().map(|b| b.len() as u64).unwrap_or(blen));
+        let new = val.as_ref().map(|b| b.len() as u64).unwrap_or(blen);
+        match val {
+            Some(v) => {
+                st.dirty.insert(idx, Some(v));
+            }
+            None => {
+                if st.map.get(idx).is_some() {
+                    st.dirty.insert(idx, None);
+                } else {
+                    st.dirty.remove(&idx);
+                }
+            }
+        }
+        st.dirty_bytes = st.dirty_bytes.saturating_sub(old.unwrap_or(0)) + if st.dirty.contains_key(&idx) { new } else { 0 };
+    }
+
+    /// Current content of block `idx` (dirty buffer first, then committed map, else zeros).
+    fn current_block(&self, st: &LiveState, idx: u64) -> Result<Vec<u8>, String> {
+        let blen = st.map.block_len(idx) as usize;
+        match st.dirty.get(&idx) {
+            Some(Some(v)) => Ok(v.clone()),
+            Some(None) => Ok(vec![0u8; blen]),
+            None => match st.map.get(idx) {
+                Some(h) => {
+                    let b = fetch_block(&self.store, None, &h)?;
+                    if b.len() != blen {
+                        return Err(format!("block {idx}: stored len {} != expected {blen}", b.len()));
+                    }
+                    Ok(b.as_ref().clone())
+                }
+                None => Ok(vec![0u8; blen]),
+            },
+        }
     }
 
     pub fn read(&self, off: u64, buf: &mut [u8], cache: &ChunkCache) -> Result<(), String> {
-        let st = self.state.read().map_err(|_| "overlay lock poisoned".to_string())?;
-        let bk = Backing { objects: &self.store, segs: &self.segs };
-        delta::read_logical(&self.map, &bk, Some(&st.overlay), off, buf, Some(cache))
+        let end = off.checked_add(buf.len() as u64).ok_or("read offset overflow")?;
+        let st = self.state.read().map_err(|_| "disk lock poisoned".to_string())?;
+        if end > st.map.size {
+            return Err(format!("read [{off}, {end}) beyond disk size {}", st.map.size));
+        }
+        let bk = Backing { objects: &self.store };
+        let mut pos = off;
+        let mut done = 0usize;
+        while pos < end {
+            let idx = pos / BLOCK_BYTES;
+            let block_start = idx * BLOCK_BYTES;
+            let blen = st.map.block_len(idx);
+            let in_block = (pos - block_start) as usize;
+            let n = ((block_start + blen) - pos).min(end - pos) as usize;
+            match st.dirty.get(&idx) {
+                Some(Some(v)) => buf[done..done + n].copy_from_slice(&v[in_block..in_block + n]),
+                Some(None) => buf[done..done + n].fill(0),
+                None => match st.map.get(idx) {
+                    None => buf[done..done + n].fill(0),
+                    Some(h) => {
+                        let block = fetch_block(&self.store, Some(cache), &h).map_err(|e| format!("block {idx}: {e}"))?;
+                        if block.len() as u64 != blen {
+                            return Err(format!("block {idx}: stored len {} != expected {blen}", block.len()));
+                        }
+                        buf[done..done + n].copy_from_slice(&block[in_block..in_block + n]);
+                    }
+                },
+            }
+            pos += n as u64;
+            done += n;
+        }
+        let _ = bk;
+        Ok(())
     }
 
     pub fn write(&self, off: u64, data: &[u8]) -> Result<(), String> {
@@ -188,46 +239,64 @@ impl LiveDisk {
             return Err("disk is attached read-only".into());
         }
         let end = off.checked_add(data.len() as u64).ok_or("offset overflow")?;
-        if end > self.map.size {
+        let mut st = self.state.write().map_err(|_| "disk lock poisoned".to_string())?;
+        if end > st.map.size {
             return Err("write beyond disk size".into());
         }
-        let mut st = self.state.write().map_err(|_| "overlay lock poisoned".to_string())?;
-        let len = data.len() as u64;
-        if crate::fsutil::all_zero(data) {
-            Self::writable(&mut st)?.append_zero(off, len).map_err(|e| e.to_string())?;
-            st.overlay.put(off, len, true, 0, 0);
-            return Ok(());
+        let mut pos = off;
+        let mut done = 0usize;
+        while pos < end {
+            let idx = pos / BLOCK_BYTES;
+            let block_start = idx * BLOCK_BYTES;
+            let blen = st.map.block_len(idx);
+            let in_block = (pos - block_start) as usize;
+            let n = ((block_start + blen) - pos).min(end - pos) as usize;
+            let mut cur = self.current_block(&st, idx)?;
+            cur[in_block..in_block + n].copy_from_slice(&data[done..done + n]);
+            let val = if crate::fsutil::all_zero(&cur) { None } else { Some(cur) };
+            Self::set_dirty(&mut st, idx, val, blen);
+            pos += n as u64;
+            done += n;
         }
-        if Self::writable(&mut st)?.should_roll() {
-            let dir = self.dir.clone();
-            let disk = self.disk_idx;
-            let nw = Self::writable(&mut st)?.roll(&dir, disk).map_err(|e| e.to_string())?;
-            let f = nw.file().map_err(|e| e.to_string())?;
-            st.overlay.files.push(f);
-            st.cur_seg = st.overlay.files.len() - 1;
-            st.writer = Some(nw);
+        if st.dirty_bytes > self.dirty_cap {
+            self.commit_locked(&mut st)?;
         }
-        let (data_off, comp) = Self::writable(&mut st)?.append_write(off, data).map_err(|e| e.to_string())?;
-        let seg = st.cur_seg;
-        st.overlay.put_rec(off, len, false, seg, data_off, comp);
         Ok(())
     }
 
-    /// TRIM / WRITE_ZEROES: record a zero extent (physical space freed only at GC/fold).
+    /// TRIM / WRITE_ZEROES: zero the range in the write-back buffer (no object written yet).
     pub fn zero(&self, off: u64, len: u64) -> Result<(), String> {
         if self.readonly {
             return Err("disk is attached read-only".into());
         }
         let end = off.checked_add(len).ok_or("offset overflow")?;
-        if end > self.map.size {
+        let mut st = self.state.write().map_err(|_| "disk lock poisoned".to_string())?;
+        if end > st.map.size {
             return Err("trim beyond disk size".into());
         }
         if len == 0 {
             return Ok(());
         }
-        let mut st = self.state.write().map_err(|_| "overlay lock poisoned".to_string())?;
-        Self::writable(&mut st)?.append_zero(off, len).map_err(|e| e.to_string())?;
-        st.overlay.put(off, len, true, 0, 0);
+        let mut pos = off;
+        while pos < end {
+            let idx = pos / BLOCK_BYTES;
+            let block_start = idx * BLOCK_BYTES;
+            let blen = st.map.block_len(idx);
+            let in_block = (pos - block_start) as usize;
+            let n = ((block_start + blen) - pos).min(end - pos) as usize;
+            if in_block == 0 && n as u64 == blen {
+                Self::set_dirty(&mut st, idx, None, blen);
+            } else {
+                let mut cur = self.current_block(&st, idx)?;
+                cur[in_block..in_block + n].fill(0);
+                let val = if crate::fsutil::all_zero(&cur) { None } else { Some(cur) };
+                Self::set_dirty(&mut st, idx, val, blen);
+            }
+            pos += n as u64;
+        }
+        if st.dirty_bytes > self.dirty_cap {
+            self.commit_locked(&mut st)?;
+        }
         Ok(())
     }
 
@@ -238,23 +307,71 @@ impl LiveDisk {
         match self.flush_mode {
             FlushMode::Lazy => Ok(()),
             FlushMode::Debounce => {
-                let mut last = self.last_sync.lock().unwrap();
+                let last = self.last_commit.lock().unwrap();
                 if last.elapsed() < FLUSH_DEBOUNCE {
                     return Ok(());
                 }
-                let mut st = self.state.write().map_err(|_| io::Error::other("overlay lock poisoned"))?;
-                if let Some(w) = st.writer.as_mut() {
-                    w.sync()?;
-                }
-                *last = std::time::Instant::now();
-                Ok(())
+                drop(last);
+                self.commit().map_err(io::Error::other).map(|_| ())
             }
-            FlushMode::Safe => {
-                let mut st = self.state.write().map_err(|_| io::Error::other("overlay lock poisoned"))?;
-                match st.writer.as_mut() {
-                    Some(w) => w.sync(),
-                    None => Ok(()),
+            FlushMode::Safe => self.commit().map_err(io::Error::other).map(|_| ()),
+        }
+    }
+
+    /// Commit dirty blocks: compress each touched block into an object (dedup: identical
+    /// plaintext blocks are written once), fsync objects, atomically rewrite the map.
+    /// Returns the number of blocks written/cleared.
+    pub fn commit(&self) -> Result<u64, String> {
+        if self.readonly {
+            return Ok(0);
+        }
+        let mut st = self.state.write().map_err(|_| "disk lock poisoned".to_string())?;
+        if st.dirty.is_empty() {
+            return Ok(0);
+        }
+        self.commit_locked(&mut st)
+    }
+
+    fn commit_locked(&self, st: &mut LiveState) -> Result<u64, String> {
+        let dirty = std::mem::take(&mut st.dirty);
+        let saved_bytes = st.dirty_bytes;
+        st.dirty_bytes = 0;
+        let res: Result<u64, String> = (|| {
+            let mut new_map = st.map.clone();
+            let mut changes = 0u64;
+            for (idx, val) in &dirty {
+                match val {
+                    None => {
+                        if new_map.get(*idx).is_some() {
+                            new_map.set(*idx, None);
+                            changes += 1;
+                        }
+                    }
+                    Some(data) => {
+                        let h = self.store.put_nosync(data).map_err(|e| format!("put block {idx}: {e}"))?;
+                        if new_map.get(*idx) != Some(h) {
+                            new_map.set(*idx, Some(h));
+                            changes += 1;
+                        }
+                    }
                 }
+            }
+            self.store.flush().map_err(|e| format!("flush objects: {e}"))?;
+            new_map.validate()?;
+            new_map.write_file(&self.map_path)?;
+            st.map = new_map;
+            Ok(changes)
+        })();
+        match res {
+            Ok(n) => {
+                *self.last_commit.lock().unwrap() = Instant::now();
+                Ok(n)
+            }
+            Err(e) => {
+                // keep the dirty data so nothing is lost in memory; a retry can commit it
+                st.dirty = dirty;
+                st.dirty_bytes = saved_bytes;
+                Err(e)
             }
         }
     }
@@ -863,7 +980,7 @@ mod tests {
         let meta = test_vm(&pool);
         let did = meta.disks[0].disk.clone();
         let map = pool.load_map(&meta.id, 0).unwrap();
-        let disk = LiveDisk::new("disk0".into(), 0, map.clone(), pool.objects.clone(), pool.segs.clone(), false, FlushMode::Safe, pool.disk_dir(&did)).unwrap();
+        let disk = LiveDisk::new("disk0".into(), 0, map.clone(), pool.disk_map_path(&did), pool.objects.clone(), FlushMode::Safe).unwrap();
         let sock = dir.join("run").join("test.nbd");
         let mut srv = NbdServer::start(sock.clone(), vec![disk.clone()]).unwrap();
 
@@ -889,21 +1006,29 @@ mod tests {
         // out of bounds write is rejected, connection stays usable
         assert_eq!(c.write(c.size - 10, &[1u8; 100]), EINVAL);
 
-        // abrupt close then stop server
+        // abrupt close then stop server; commit the buffered mutations (stop() does this in LiveVm)
         drop(c);
         srv.stop();
         assert!(!sock.exists());
+        disk.commit().unwrap();
 
-        // fold: data must survive on disk
-        let rep = pool.fold_vm(&meta.id).unwrap();
-        assert!(rep.new_objects > 0, "fold should have written objects");
+        // flush committed (safe mode): data must survive on disk already
         let map2 = pool.load_map(&meta.id, 0).unwrap();
+        assert!(map2.blocks.len() > 0, "flush should have committed objects");
         let mut buf = vec![0u8; 8192];
         map2.read(&pool.backing(), 65536, &mut buf).unwrap();
-        assert!(buf[..4096].iter().all(|&b| b == 0), "trimmed range must read zero after fold");
+        assert!(buf[..4096].iter().all(|&b| b == 0), "trimmed range must read zero after commit");
         assert_eq!(&buf[4096..4196], &pat[4096..4196]);
         assert_eq!(buf[4196..], pat[4196..]);
-        assert!(!pool.has_deltas(&meta.id, 0));
+        // an overwrite after commit stays buffered until the next flush/stop
+        let disk2 = LiveDisk::new("disk0".into(), 0, map2.clone(), pool.disk_map_path(&did), pool.objects.clone(), FlushMode::Safe).unwrap();
+        disk2.write(0, b"buffered").unwrap();
+        assert!(disk2.dirty_bytes() > 0);
+        assert_eq!(pool.load_map(&meta.id, 0).unwrap().blocks.len(), map2.blocks.len(), "map unchanged while buffered");
+        disk2.commit().unwrap();
+        let mut b2 = [0u8; 8];
+        pool.load_map(&meta.id, 0).unwrap().read(&pool.backing(), 0, &mut b2).unwrap();
+        assert_eq!(&b2, b"buffered");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -925,7 +1050,6 @@ mod tests {
             assert_eq!(&buf, b"hello");
             drop(ld);
             live.stop();
-            pool.fold_vm(&meta.id).unwrap();
         }
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -936,7 +1060,7 @@ mod tests {
         let meta = test_vm(&pool);
         let did = meta.disks[0].disk.clone();
         let map = pool.load_map(&meta.id, 0).unwrap();
-        let disk = LiveDisk::new("disk0".into(), 0, map, pool.objects.clone(), pool.segs.clone(), false, FlushMode::Safe, pool.disk_dir(&did)).unwrap();
+        let disk = LiveDisk::new("disk0".into(), 0, map, pool.disk_map_path(&did), pool.objects.clone(), FlushMode::Safe).unwrap();
         let sock = dir.join("run").join("oob.nbd");
         let srv = NbdServer::start(sock.clone(), vec![disk]).unwrap();
         let mut c = TestClient::connect(&sock, "disk0");

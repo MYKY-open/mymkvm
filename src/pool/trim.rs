@@ -1,15 +1,14 @@
 //! Offline filesystem-aware free-space trimming ("host-side TRIM").
 //!
 //! Reads the guest filesystem's own allocation metadata straight from the pool disk — no guest
-//! cooperation needed, the VM must be stopped — turns every free cluster/block into a zero
-//! range in a synthetic delta segment, then folds. The old chunk objects become unreferenced
-//! and the next GC sweeps them (same effect as guest TRIM, without drivers).
+//! cooperation needed, the VM must be stopped — clears the map entries (or zeroes the plaintext
+//! of partial blocks) covering every free cluster/block. The old block objects become
+//! unreferenced and the next GC sweeps them (same effect as guest TRIM, without drivers).
 //!
 //! Supported: NTFS, ext2/ext3/ext4, FAT12/16/32, exFAT — on a whole-disk filesystem or inside
 //! MBR (incl. extended/logical) / GPT partitions.
 
-use super::delta::DeltaWriter;
-use super::map::{Backing, DiskMap};
+use super::map::{Backing, BlockMap as DiskMap, BLOCK_BYTES};
 use super::Pool;
 
 #[derive(Clone, Debug, Default)]
@@ -19,8 +18,8 @@ pub struct TrimReport {
     /// (byte offset of the filesystem, name, free bytes) for each trimmed volume
     pub parts: Vec<(u64, String, u64)>,
     pub warnings: Vec<String>,
-    pub fold_records: u64,
-    pub extents_after: usize,
+    pub blocks_changed: u64,
+    pub blocks_after: usize,
 }
 
 type FsOut = Option<(String, Vec<(u64, u64)>, Vec<String>)>;
@@ -696,8 +695,7 @@ impl Pool {
     /// guest filesystem marks free, then fold. No VM may be running. Run GC afterwards.
     pub fn trim_disk_id(&self, id: &str) -> Result<TrimReport, String> {
         self.read_disk(id)?;
-        self.fold_disk_id(id)?;
-        let map = self.load_disk_map(id)?;
+        let mut map = self.load_disk_map(id)?;
         let bk = self.backing();
         let (ranges, parts, warnings) = collect_free_ranges(&map, &bk)?;
         let free_bytes: u64 = ranges.iter().map(|(a, b)| b - a).sum();
@@ -709,25 +707,41 @@ impl Pool {
             ..Default::default()
         };
         if ranges.is_empty() {
-            rep.extents_after = map.extents.len();
+            rep.blocks_after = map.block_count();
             return Ok(rep);
         }
-        let dir = self.disk_dir(id);
-        {
-            let mut w = DeltaWriter::create_with(&dir, 0, self.is_flat()).map_err(|e| format!("delta create: {e}"))?;
-            for (a, b) in &ranges {
-                let mut pos = *a;
-                while pos < *b {
-                    let n = (*b - pos).min(1u64 << 30);
-                    w.append_zero(pos, n).map_err(|e| format!("delta zero: {e}"))?;
-                    pos += n;
+        let mut changed = 0u64;
+        for &(a, b) in &ranges {
+            let mut pos = a;
+            while pos < b {
+                let idx = pos / BLOCK_BYTES;
+                let bs = idx * BLOCK_BYTES;
+                let blen = map.block_len(idx);
+                let inb = (pos - bs) as usize;
+                let n = ((bs + blen) - pos).min(b - pos) as usize;
+                if inb == 0 && n as u64 == blen {
+                    if map.get(idx).is_some() {
+                        map.set(idx, None);
+                        changed += 1;
+                    }
+                } else if let Some(h) = map.get(idx) {
+                    let mut cur = self.objects.get(&h).map_err(|e| format!("block {idx}: {e}"))?;
+                    cur[inb..inb + n].fill(0);
+                    if crate::fsutil::all_zero(&cur) {
+                        map.set(idx, None);
+                    } else {
+                        let nh = self.objects.put(&cur).map_err(|e| e.to_string())?;
+                        map.set(idx, Some(nh));
+                    }
+                    changed += 1;
                 }
+                pos += n as u64;
             }
-            w.sync().map_err(|e| format!("delta sync: {e}"))?;
         }
-        let fold = self.fold_disk_id(id)?.ok_or("fold produced no report")?;
-        rep.fold_records = fold.records;
-        rep.extents_after = self.load_disk_map(id)?.extents.len();
+        self.objects.flush().map_err(|e| format!("flush objects: {e}"))?;
+        map.write_file(&self.disk_map_path(id))?;
+        rep.blocks_changed = changed;
+        rep.blocks_after = map.block_count();
         Ok(rep)
     }
 

@@ -1,10 +1,10 @@
 //! egui control console: VM list + editor, pool/GC tab, QEMU build tab, preflight banner.
-//! All blocking work (build, GC, fold, import/export, start/stop) runs on worker threads
+//! All blocking work (build, GC, commit, import/export, start/stop) runs on worker threads
 //! and reports back through an mpsc channel polled in `update`.
 
 use crate::guest_agent;
 use crate::paths::Paths;
-use crate::pool::fold::ResizeOutcome;
+use crate::pool::ResizeOutcome;
 use crate::pool::img::resolve_qemu_img;
 use crate::pool::{Pool, PoolStats, LiveVm};
 use crate::preflight::{self, Check, Level, UiPrefs};
@@ -103,8 +103,6 @@ pub struct App {
     machine_cache: HashMap<String, Vec<(String, String)>>,
     build_opts: BuildOptions,
     autogc: crate::pool::AutoGcConfig,
-    /// fresh pool (no manifest yet): ask which storage mode to use
-    ask_pool_mode: bool,
     trim_busy: bool,
     /// Pool-level named disks (managed in the Pool tab).
     disks: Vec<crate::pool::PoolDisk>,
@@ -161,7 +159,6 @@ fn wait_exit(exited: &Arc<(Mutex<bool>, Condvar)>, dur: Duration) -> bool {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, paths: Paths) -> Result<App, String> {
         paths.create_all().map_err(|e| format!("create data dirs: {e}"))?;
-        let fresh_pool = !paths.pool().join("manifest").is_file();
         let pool = Pool::open_or_init(&paths.data)?;
         let (tx, rx) = std::sync::mpsc::channel();
         let prefs = preflight::load_prefs(&paths);
@@ -201,7 +198,6 @@ impl App {
             machine_cache: HashMap::new(),
             build_opts,
             autogc,
-            ask_pool_mode: fresh_pool,
             trim_busy: false,
             disks,
             new_disk_name: String::new(),
@@ -415,39 +411,29 @@ impl App {
     }
 
     fn on_vm_exited(&mut self, vmid: String, code: i32) {
-        if let Some(rt) = self.runtimes.get_mut(&vmid) {
-            rt.state = VmState::Folding;
-            if let Some(live) = rt.live.take() {
-                live.stop();
+        let (live, plock) = match self.runtimes.get_mut(&vmid) {
+            Some(rt) => {
+                rt.state = VmState::Folding;
+                (rt.live.take(), rt._lock.take())
             }
-            rt._lock = None;
-        }
-        self.msg(if self.pool.is_flat() {
-            format!("vm {vmid} exited (code {code}); committing flat deltas (segments are linked, no data rewrite)")
-        } else {
-            format!("vm {vmid} exited (code {code}); folding delta")
-        });
+            None => (None, None),
+        };
+        self.msg(format!("vm {vmid} exited (code {code}); committing buffered block writes"));
         let pool = self.pool.clone();
         let tx = self.tx.clone();
         let vmid2 = vmid.clone();
         let agcfg = self.autogc.clone();
         thread::spawn(move || {
-            let res = pool.fold_vm(&vmid2).map(|r| {
-                let mut m = if pool.is_flat() {
-                    format!(
-                        "committed {} flat disk(s): {} records linked into segments (no data rewrite)",
-                        r.disks.len(),
-                        r.disks.iter().map(|d| d.records).sum::<u64>()
-                    )
-                } else {
-                    format!(
-                        "folded {} disk(s): {} records, {} new objects, {} rechunked",
-                        r.disks.len(),
-                        r.disks.iter().map(|d| d.records).sum::<u64>(),
-                        r.new_objects,
-                        fmt_bytes(r.bytes_rechunked)
-                    )
+            let res = (|| -> Result<String, String> {
+                let mut m = match live {
+                    Some(l) => {
+                        let n = l.stop_and_commit()?;
+                        format!("committed {n} block(s)")
+                    }
+                    None => "no live disks to commit".to_string(),
                 };
+                // release the pool shared lock before auto-GC tries the exclusive lock
+                drop(plock);
                 match pool.auto_gc_if_needed(&agcfg) {
                     Ok(Some(g)) => m.push_str(&format!(
                         " · auto-GC swept {} objects ({})",
@@ -457,8 +443,8 @@ impl App {
                     Ok(None) => {}
                     Err(e) => m.push_str(&format!(" · auto-GC failed: {e}")),
                 }
-                m
-            });
+                Ok(m)
+            })();
             let _ = tx.send(Ev::FoldDone { vmid: vmid2, res });
         });
     }
@@ -503,14 +489,13 @@ impl App {
             return;
         }
         self.gc_busy = true;
-        self.msg("GC started (fold + mark + sweep)...");
+        self.msg("GC started (mark + sweep unreferenced objects)...");
         let pool = self.pool.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
             let res = pool.gc().map(|g| {
                 format!(
-                    "GC done: folded {} disk(s), swept {} objects ({}) / kept {} objects ({}), manifest generation {}",
-                    g.fold.disks.len(),
+                    "GC done: swept {} objects ({}) / kept {} objects ({}), manifest generation {}",
                     g.swept_objects,
                     fmt_bytes(g.swept_bytes),
                     g.kept_objects,
@@ -620,7 +605,7 @@ impl App {
                     self.runtimes.remove(&vmid);
                     match res {
                         Ok(m) => self.msg(format!("vm {vmid}: {m}")),
-                        Err(e) => self.set_error(format!("fold failed: {e}")),
+                        Err(e) => self.set_error(format!("commit failed: {e}")),
                     }
                     self.refresh_stats_async();
                 }
@@ -1050,26 +1035,26 @@ impl App {
                                 egui::ComboBox::from_id_salt("disk_flush_combo")
                                     .selected_text(flush_label(&d.disk_flush))
                                     .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut d.disk_flush, "safe".into(), "safe — fdatasync on every guest flush");
-                                        ui.selectable_value(&mut d.disk_flush, "lazy".into(), "lazy — ignore guest flushes (fastest on USB)");
-                                        ui.selectable_value(&mut d.disk_flush, "debounce".into(), "debounce — sync at most every 5 s");
+                                        ui.selectable_value(&mut d.disk_flush, "safe".into(), "safe — commit + fsync on every guest flush");
+                                        ui.selectable_value(&mut d.disk_flush, "lazy".into(), "lazy — commit only at stop / buffer full (fastest on USB)");
+                                        ui.selectable_value(&mut d.disk_flush, "debounce".into(), "debounce — commit at most every 5 s");
                                     });
                             });
                             match d.disk_flush.trim() {
                                 "lazy" => {
                                     ui.colored_label(
                                         egui::Color32::from_rgb(240, 200, 120),
-                                        "risk: power loss / unplug can lose recently flushed data (guest FS damage possible)",
+                                        "risk: power loss / unplug loses up to the write-back buffer (256 MiB) incl. flushed data (guest FS damage possible)",
                                     );
                                 }
                                 "debounce" => {
                                     ui.colored_label(
                                         egui::Color32::from_rgb(240, 200, 120),
-                                        "risk: up to ~5 s of flushed data can be lost on power loss / unplug",
+                                        "risk: up to ~5 s of writes can be lost on power loss / unplug",
                                     );
                                 }
                                 _ => {
-                                    ui.small("default: durable, but guest flushes stall on slow USB");
+                                    ui.small("default: durable; each guest flush zstd-compresses the dirty blocks once and fsyncs them");
                                 }
                             }
                         });
@@ -1525,25 +1510,20 @@ impl App {
         let st = self.stats.clone();
         ui.heading("Storage pool");
         ui.label(format!(
-            "pool id {} · mode {} · generation {} · CDC min {} / avg {} / max {} · {}",
+            "pool id {} · generation {} · {} · {} KiB compressed blocks (write-back, content-addressed)",
             self.pool.manifest.pool_id,
-            self.pool.manifest.mode,
             self.pool.manifest.generation,
-            self.pool.manifest.cdc.min,
-            self.pool.manifest.cdc.avg,
-            self.pool.manifest.cdc.max,
-            self.pool.manifest.algo
+            self.pool.manifest.algo,
+            crate::pool::map::BLOCK_BYTES / 1024
         ));
-        if self.pool.is_flat() {
-            ui.small("flat mode: append-only segment records (no dedup, ~1x write); GC = compaction");
-        }
+        ui.small("guest writes are buffered in RAM; commits zstd-compress each touched block once (dedup by content hash) and rewrite the block map. GC only deletes unreferenced objects.");
         ui.add_space(8.0);
         egui::Grid::new("pool_stats").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
             ui.label("Logical (sum of guest disks)");
             ui.label(fmt_bytes(st.logical));
             ui.end_row();
-            ui.label("Physical (objects + deltas)");
-            ui.label(format!("{} (objects {}, deltas {})", fmt_bytes(st.physical), fmt_bytes(st.objects_bytes), fmt_bytes(st.delta_bytes)));
+            ui.label("Physical (objects)");
+            ui.label(fmt_bytes(st.objects_bytes));
             ui.end_row();
             ui.label("Dedup + compression ratio");
             ui.label(format!("{:.2}x", st.ratio()));
@@ -1580,24 +1560,18 @@ impl App {
             }
         });
         ui.horizontal(|ui| {
-            if self.pool.is_flat() {
-                let mut on = self.autogc.auto_gc;
-                ui.add_enabled(false, egui::Checkbox::new(&mut on, "auto-GC after a VM stops & folds"));
-                ui.small("flat mode: GC = compaction (copies all live records into fresh segments = full rewrite), so it never runs automatically — use Run GC when you want to reclaim space");
-            } else {
-                let mut changed = false;
-                changed |= ui.checkbox(&mut self.autogc.auto_gc, "auto-GC after a VM stops & folds").changed();
-                if self.autogc.auto_gc {
-                    ui.label("when dead >");
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut self.autogc.threshold_mb).range(1..=1 << 20).suffix(" MiB"))
-                        .changed();
-                }
-                if changed {
-                    let _ = crate::pool::save_auto_gc(&self.paths, &self.autogc);
-                }
-                ui.small("sweeps unreferenced objects (no data rewrite); skipped automatically while another VM is running");
+            let mut changed = false;
+            changed |= ui.checkbox(&mut self.autogc.auto_gc, "auto-GC after a VM stops & commits").changed();
+            if self.autogc.auto_gc {
+                ui.label("when dead >");
+                changed |= ui
+                    .add(egui::DragValue::new(&mut self.autogc.threshold_mb).range(1..=1 << 20).suffix(" MiB"))
+                    .changed();
             }
+            if changed {
+                let _ = crate::pool::save_auto_gc(&self.paths, &self.autogc);
+            }
+            ui.small("GC only deletes unreferenced objects (no data rewrite); skipped automatically while another VM is running");
         });
         ui.separator();
         ui.strong("Pool usage per disk");
@@ -1635,12 +1609,12 @@ impl App {
                     }
                     let users = if d.attached_by.is_empty() { "unattached".to_string() } else { d.attached_by.join(", ") };
                     resp.on_hover_text(format!(
-                        "pool bytes (attributed): {}\nunique raw: {}\nthrough map (with repeats): {}\nlogical disk: {}\n{} extents, {} snapshot(s)\nattached: {}",
+                        "pool bytes (attributed): {}\nunique raw: {}\nthrough map (with repeats): {}\nlogical disk: {}\n{} non-zero block(s), {} snapshot(s)\nattached: {}",
                         fmt_bytes(d.physical),
                         fmt_bytes(d.unique_raw),
                         fmt_bytes(d.referenced_raw),
                         fmt_bytes(d.logical),
-                        d.extents,
+                        d.blocks,
                         d.snapshots,
                         users
                     ));
@@ -1725,11 +1699,10 @@ impl App {
         egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
             for pd in &disks {
                 let users = self.pool.disk_attached_by(&pd.id);
-                let (extents, map_size) = match self.pool.load_disk_map(&pd.id) {
-                    Ok(m) => (m.extents.len(), m.size),
+                let (blocks, map_size) = match self.pool.load_disk_map(&pd.id) {
+                    Ok(m) => (m.block_count(), m.size),
                     Err(_) => (0, 0),
                 };
-                let delta_bytes: u64 = self.pool.disk_deltas(&pd.id).iter().filter_map(|(_, p)| fs::metadata(p).ok()).map(|md| md.len()).sum();
                 let busy = users.iter().any(|(v, _, _)| self.vm_state(v).is_running());
                 ui.horizontal(|ui| {
                     ui.strong(pd.name.clone());
@@ -1738,10 +1711,7 @@ impl App {
                         ui.small(format!("clone of {}", pd.cloned_from));
                     }
                     ui.label(fmt_bytes(map_size));
-                    ui.label(format!("{extents} extents"));
-                    if delta_bytes > 0 {
-                        ui.colored_label(egui::Color32::from_rgb(240, 200, 120), format!("unfolded delta {}", fmt_bytes(delta_bytes)));
-                    }
+                    ui.label(format!("{blocks} non-zero block(s)"));
                 });
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
@@ -1772,7 +1742,7 @@ impl App {
                     let can_trim = !any_running && !self.trim_busy && !busy;
                     if ui
                         .add_enabled(can_trim, egui::Button::new("Trim free space"))
-                        .on_hover_text("offline host-side TRIM: read the guest filesystem's own free-space bitmap (NTFS / ext2-4 / FAT / exFAT, inside MBR/GPT), zero those ranges, fold. Run GC afterwards.")
+                        .on_hover_text("offline host-side TRIM: read the guest filesystem's own free-space bitmap (NTFS / ext2-4 / FAT / exFAT, inside MBR/GPT) and clear those blocks in the map. Run GC afterwards to reclaim the objects.")
                         .clicked()
                     {
                         self.trim_busy = true;
@@ -1789,11 +1759,11 @@ impl App {
                                     .collect();
                                 (
                                     format!(
-                                        "trimmed {} free space ({} ranges; {}); {} extents left — run GC to reclaim objects",
+                                        "trimmed {} free space ({} ranges; {}); {} block(s) left — run GC to reclaim objects",
                                         fmt_bytes(r.free_bytes),
                                         r.ranges,
                                         if parts.is_empty() { "no volume".to_string() } else { parts.join(", ") },
-                                        r.extents_after
+                                        r.blocks_after
                                     ),
                                     r.warnings,
                                 )
@@ -1821,7 +1791,7 @@ impl App {
                     }
                     let dirty = (gb - cur_gb).abs() > 0.004;
                     if dirty {
-                        if ui.add_enabled(!any_running && !busy, egui::Button::new("Apply resize")).on_hover_text("Grow = extend map instantly; shrink = full repack (may take a while)").clicked() {
+                        if ui.add_enabled(!any_running && !busy, egui::Button::new("Apply resize")).on_hover_text("Grow = extend the map; shrink = drop blocks past the new end (no data rewrite; run GC to reclaim)").clicked() {
                             let pool = self.pool.clone();
                             let tx = self.tx.clone();
                             let did = pd.id.clone();
@@ -1830,15 +1800,16 @@ impl App {
                             if bytes > map_size {
                                 self.msg(format!("growing '{}'...", pd.name));
                             } else {
-                                self.msg(format!("shrinking '{}': full repack running...", pd.name));
+                                self.msg(format!("shrinking '{}' (dropping out-of-range blocks; run GC to reclaim)...", pd.name));
                             }
                             self.disk_resize_draft.remove(&pd.id);
                             thread::spawn(move || {
                                 let res = pool.resize_disk_id(&did, bytes).map(|o| match o {
-                                    ResizeOutcome::Grown { to, .. } => format!("resized to {}", fmt_bytes(to)),
-                                    ResizeOutcome::Repacked { to, objects_written, .. } => {
-                                        format!("shrunk (full repack) to {} ({} objects)", fmt_bytes(to), objects_written)
+                                    ResizeOutcome::Grown { to, .. } => format!("grown to {}", fmt_bytes(to)),
+                                    ResizeOutcome::Shrunk { to, blocks_dropped, .. } => {
+                                        format!("shrunk to {} ({} blocks dropped)", fmt_bytes(to), blocks_dropped)
                                     }
+                                    ResizeOutcome::Unchanged { size } => format!("unchanged ({})", fmt_bytes(size)),
                                 });
                                 let _ = tx.send(Ev::ResizeDone { disk: nm, res });
                             });
@@ -2017,9 +1988,9 @@ fn serial_mode_label(m: &str) -> &'static str {
 
 fn flush_label(f: &str) -> &'static str {
     match f.trim() {
-        "lazy" => "lazy (no flush sync)",
+        "lazy" => "lazy (commit at stop/buffer full)",
         "debounce" => "debounce (5 s)",
-        _ => "safe (fdatasync)",
+        _ => "safe (commit on guest flush)",
     }
 }
 
@@ -2224,7 +2195,7 @@ impl App {
         // --- Rollback confirm ---
         if let Some((vmid, snap)) = self.confirm_rollback.clone().and_then(|s| self.selected.clone().map(|v| (v, s))) {
             egui::Window::new("Rollback snapshot").collapsible(false).resizable(false).show(ctx, |ui| {
-                ui.label(format!("Roll back disk maps to snapshot '{snap}'? Current content since then is lost (delta dropped)."));
+                ui.label(format!("Roll back disk maps to snapshot '{snap}'? Current disk content since then is replaced by the snapshot maps."));
                 ui.horizontal(|ui| {
                     if ui.button("Rollback").clicked() {
                         match self.pool.snapshot_rollback(&vmid, &snap) {
@@ -2494,80 +2465,6 @@ impl App {
                 });
             if !open {
                 self.usb_picker = false;
-            }
-        }
-
-        // --- First-run pool mode chooser ---
-        if self.ask_pool_mode {
-            let mut pick: Option<&'static str> = None;
-            egui::Window::new("Choose pool storage mode")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .default_width(820.0)
-                .show(ctx, |ui| {
-                    ui.label("This pool is empty. Pick how all VM disk data will be stored in it.");
-                    ui.colored_label(
-                        egui::Color32::from_rgb(240, 200, 120),
-                        "The choice is permanent: it is written into the pool manifest and cannot be changed later without a new pool.",
-                    );
-                    ui.add_space(8.0);
-                    let cols = [
-                        (
-                            "chunked",
-                            "chunked — content-addressed with dedup",
-                            [
-                                "Guest writes are split into content-defined chunks, hashed, zstd-compressed and stored once per unique chunk.",
-                                "Dedup: identical data across different disks, clones and snapshots is stored only once.",
-                                "Snapshots and disk clones stay cheap; only changed chunks exist on disk.",
-                                "Fold re-chunks the changed regions and writes new objects: roughly 1.5-2x bytes written per guest byte.",
-                                "GC only sweeps objects no map references anymore (no data rewrite); auto-GC can run after a VM stops.",
-                                "Best fit: SSD/HDD storage, several VMs or clones of similar systems, frequent snapshots.",
-                            ],
-                            "Use chunked mode",
-                        ),
-                        (
-                            "flat",
-                            "flat — append-only, write once",
-                            [
-                                "Guest writes are appended as zstd-compressed records to segment files; nothing is re-chunked or rewritten.",
-                                "Stopping the VM only commits the map (delta logs are hard-linked into segments, no data rewrite): guest writes land about once.",
-                                "No dedup: the same data written by two disks is stored twice (compression still applies per record).",
-                                "No chunk-level reclaim: GC compacts segments by copying still-live records into fresh files (a full rewrite of live data), so it runs only when you press Run GC.",
-                                "Snapshots still work (maps are copied); clones copy the map and then share nothing.",
-                                "Best fit: USB sticks / write-sensitive or slow storage, one-off OS installs.",
-                            ],
-                            "Use flat mode",
-                        ),
-                    ];
-                    ui.columns(2, |cols_ui| {
-                        for (slot, (mode, title, bullets, button)) in cols_ui.iter_mut().zip(cols.iter()) {
-                            egui::Frame::group(slot.style()).show(slot, |ui| {
-                                ui.set_min_width(370.0);
-                                ui.heading(*title);
-                                ui.add_space(4.0);
-                                for b in bullets {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label("-");
-                                        ui.label(*b);
-                                    });
-                                    ui.add_space(2.0);
-                                }
-                                ui.add_space(4.0);
-                                if ui.button(*button).clicked() {
-                                    pick = Some(*mode);
-                                }
-                            });
-                        }
-                    });
-                });
-            if let Some(mode) = pick {
-                match self.pool.set_mode_if_empty(mode) {
-                    Ok(()) => self.msg(format!("pool mode: {mode}")),
-                    Err(e) => self.set_error(e),
-                }
-                self.ask_pool_mode = false;
-                self.refresh_stats_async();
             }
         }
 

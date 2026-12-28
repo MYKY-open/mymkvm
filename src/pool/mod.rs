@@ -1,42 +1,44 @@
-//! The pool ("logical superblock"): one shared content-addressed object store for all VMs,
-//! per-VM-per-disk extent maps, append-only delta logs, offline GC, manual snapshots.
+//! The pool ("logical superblock"): one shared content-addressed, zstd-compressed object store
+//! for all VM disks (fixed 64 KiB plaintext blocks), named pool disks, snapshots, GC.
 //!
 //! On-disk layout (under `data/pool/`):
 //! ```text
-//! manifest                  # pool id, cdc params, algo, generation
-//! objects/<aa>/<blake3hex>  # compressed chunk files (immutable)
-//! vms/<vmid>/meta           # VM config (TOML)
-//! vms/<vmid>/disk<N>.map    # extent map per disk
-//! vms/<vmid>/disk<N>.delta-<seq>.log
+//! manifest                    # pool id, algo, generation
+//! objects/<aa>/<blake3hex>    # compressed 64 KiB blocks (immutable; dedup by plaintext hash)
+//! disks/<diskid>/{disk.toml, disk.map}
+//! vms/<vmid>/meta             # VM config (TOML)
 //! vms/<vmid>/snapshots/<name>/{meta, disk<N>.map}
 //! ```
 
 pub mod cache;
-pub mod chunker;
-pub mod delta;
-pub mod fold;
 pub mod gc;
 pub mod img;
 pub mod map;
 pub mod nbd;
 pub mod object;
-pub mod seg;
 pub mod snapshot;
 pub mod trim;
 
 use crate::fsutil;
 use crate::paths::Paths;
 use crate::vm::{self, DiskKind, VmMeta};
-use chunker::CdcParams;
-use map::{DiskMap, Extent as DiskMapExtent};
+use map::{Backing, BlockMap as DiskMap};
 use object::ObjectStore;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const MANIFEST_VERSION: u32 = 1;
+pub const MANIFEST_VERSION: u32 = 2;
 /// NBD min/preferred block size advertised.
 pub const BLOCK_SIZE: u64 = 4096;
+
+/// Result of a pool disk resize.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ResizeOutcome {
+    Grown { from: u64, to: u64 },
+    Shrunk { from: u64, to: u64, blocks_dropped: usize },
+    Unchanged { size: u64 },
+}
 /// Auto-GC settings (persisted in `data/state/autogc.toml`).
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct AutoGcConfig {
@@ -84,22 +86,13 @@ pub const GC_RED_BYTES: u64 = 1 << 30;
 pub struct Manifest {
     pub version: u32,
     pub pool_id: String,
-    pub cdc: CdcParams,
     /// Compression algo id name (objects carry their own algo id byte).
     pub algo: String,
     pub generation: u64,
     pub created_unix: u64,
-    /// Storage mode chosen at pool creation: "chunked" (content-addressed, dedup) or
-    /// "flat" (append-only segment records, no dedup, ~1x writes — good for USB).
-    #[serde(default = "d_mode_chunked")]
-    pub mode: String,
 }
 
-fn d_mode_chunked() -> String {
-    "chunked".into()
-}
-
-/// A named, pool-level disk object (`pool/disks/<id>/{disk.toml,disk.map,delta logs}`).
+/// A named, pool-level disk object (`pool/disks/<id>/{disk.toml,disk.map}`).
 /// Disks are created/managed in the Pool tab; VMs only reference them by id.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct PoolDisk {
@@ -118,7 +111,6 @@ pub struct Pool {
     pub data_dir: PathBuf,
     pub root: PathBuf,
     pub objects: ObjectStore,
-    pub segs: seg::SegStore,
     pub manifest: Manifest,
 }
 
@@ -128,17 +120,13 @@ pub struct PoolStats {
     pub logical: u64,
     /// Bytes in objects/ (compressed).
     pub objects_bytes: u64,
-    /// Bytes in unfolded delta logs.
-    pub delta_bytes: u64,
-    /// physical = objects_bytes + delta_bytes
+    /// physical = objects_bytes
     pub physical: u64,
     /// Bytes of objects referenced by no live map / snapshot map.
     pub dead_bytes: u64,
     pub object_count: u64,
     pub dead_count: u64,
     pub vm_count: u64,
-    /// Uncompressed bytes of unique referenced objects (for the dedup+compression ratio).
-    pub live_raw_bytes: u64,
     /// Sum of all extent bytes through the live maps (counts repeats: bytes before dedup).
     pub referenced_raw_bytes: u64,
     /// Uncompressed bytes of unique referenced objects (after dedup).
@@ -158,13 +146,14 @@ pub struct DiskUsage {
     pub name: String,
     /// logical disk size (map size)
     pub logical: u64,
-    /// sum of extent bytes through this disk's live map (with repeated references)
+    /// sum of block plaintext bytes through this disk's map (with repeated references)
     pub referenced_raw: u64,
     /// unique uncompressed object bytes this disk references (live map + snapshot maps)
     pub unique_raw: u64,
     /// compressed pool bytes attributed to this disk (exclusive full + shared split)
     pub physical: u64,
-    pub extents: u64,
+    /// non-zero blocks in this disk's map
+    pub blocks: u64,
     pub snapshots: u64,
     /// attachments, e.g. "windows 10:disk0", "vm-c:disk0 (ro)"
     pub attached_by: Vec<String>,
@@ -218,17 +207,10 @@ fn random_hex(n_bytes: usize) -> String {
 }
 
 impl Pool {
-    /// Open the pool at `data_dir/pool`, initializing directories + manifest if absent
-    /// (mode defaults to "chunked").
+    /// Open the pool at `data_dir/pool`, initializing directories + manifest if absent.
     pub fn open_or_init(data_dir: &Path) -> Result<Pool, String> {
-        Pool::open_or_init_mode(data_dir, None)
-    }
-
-    /// Like [`Pool::open_or_init`], but when the manifest does not exist yet the pool is
-    /// created with `mode` ("chunked" or "flat"; default "chunked").
-    pub fn open_or_init_mode(data_dir: &Path, mode: Option<&str>) -> Result<Pool, String> {
         let root = data_dir.join("pool");
-        for d in [root.clone(), root.join("objects"), root.join("segments"), root.join("vms"), root.join("disks"), root.join("tmp")] {
+        for d in [root.clone(), root.join("objects"), root.join("vms"), root.join("disks"), root.join("tmp")] {
             fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
         // clean temp leftovers anywhere under the pool (objects/<aa>/, vms/<vmid>/, snapshots/, ...)
@@ -238,75 +220,34 @@ impl Pool {
             let s = fs::read_to_string(&mpath).map_err(|e| format!("{}: {e}", mpath.display()))?;
             vm::from_toml::<Manifest>(&s).map_err(|e| format!("bad pool manifest: {e}"))?
         } else {
-            let mode = match mode.unwrap_or("chunked") {
-                "flat" => "flat",
-                "chunked" => "chunked",
-                other => return Err(format!("unknown pool mode '{other}' (use chunked|flat)")),
-            };
             let m = Manifest {
                 version: MANIFEST_VERSION,
                 pool_id: random_hex(8),
-                cdc: CdcParams::default(),
                 algo: "zstd".into(),
                 generation: 0,
                 created_unix: now_unix(),
-                mode: mode.into(),
             };
             let s = vm::to_toml(&m)?;
             fsutil::atomic_write(&mpath, s.as_bytes()).map_err(|e| e.to_string())?;
             m
         };
         if manifest.version != MANIFEST_VERSION {
-            return Err(format!("unsupported pool manifest version {}", manifest.version));
-        }
-        manifest.cdc.validate()?;
-        if manifest.mode != "chunked" && manifest.mode != "flat" {
-            return Err(format!("unknown pool mode '{}' in manifest", manifest.mode));
+            return Err(format!(
+                "unsupported pool manifest version {} (this dev build uses v{MANIFEST_VERSION}: delete data/pool to start a fresh pool)",
+                manifest.version
+            ));
         }
         let objects = ObjectStore::new(root.join("objects"));
-        let segs = seg::SegStore::new(root.join("segments"));
-        let pool = Pool { data_dir: data_dir.to_path_buf(), root, objects, segs, manifest };
-        if let Err(e) = pool.migrate_legacy_disks() {
-            eprintln!("mymkvm: legacy disk migration: {e}");
-        }
-        Ok(pool)
+        Ok(Pool { data_dir: data_dir.to_path_buf(), root, objects, manifest })
     }
 
     pub fn from_paths(paths: &Paths) -> Result<Pool, String> {
         Pool::open_or_init(&paths.data)
     }
 
-    /// True for append-only flat mode (no chunking/dedup, segments + compaction).
-    pub fn is_flat(&self) -> bool {
-        self.manifest.mode == "flat"
-    }
-
-    /// Backing used to resolve map extents to bytes.
-    pub fn backing(&self) -> map::Backing<'_> {
-        map::Backing { objects: &self.objects, segs: &self.segs }
-    }
-
-    pub fn segments_dir(&self) -> PathBuf {
-        self.root.join("segments")
-    }
-
-    /// Switch the storage mode of an empty pool (first-run choice). Refuses when the pool
-    /// already has VMs, objects or segments.
-    pub fn set_mode_if_empty(&mut self, mode: &str) -> Result<(), String> {
-        if mode != "chunked" && mode != "flat" {
-            return Err(format!("unknown pool mode '{mode}'"));
-        }
-        if !self.list_vms()?.is_empty() {
-            return Err("pool is not empty (has VMs) — mode can only be chosen for a fresh pool".into());
-        }
-        if !self.objects.list().is_empty() {
-            return Err("pool is not empty (has objects)".into());
-        }
-        if !self.segs.list().is_empty() {
-            return Err("pool is not empty (has segments)".into());
-        }
-        self.manifest.mode = mode.to_string();
-        self.write_manifest()
+    /// Backing used to resolve map blocks to bytes.
+    pub fn backing(&self) -> Backing<'_> {
+        Backing { objects: &self.objects }
     }
 
     /// Reload manifest from disk (another handle may have bumped it), increment generation,
@@ -588,15 +529,6 @@ impl Pool {
         map.write_file(&self.disk_map_path(id))
     }
 
-    /// Unfolded delta segments of a pool disk.
-    pub fn disk_deltas(&self, id: &str) -> Vec<(u32, PathBuf)> {
-        delta::list_segments(&self.disk_dir(id), 0)
-    }
-
-    pub fn has_disk_deltas(&self, id: &str) -> bool {
-        !self.disk_deltas(id).is_empty()
-    }
-
     // ---------- VM attachment → pool disk adapters ----------
 
     /// Pool disk id attached at `meta.disks[disk]`.
@@ -652,156 +584,77 @@ impl Pool {
             .collect()
     }
 
-    /// True while the disk attached at (vmid, disk) has unfolded delta segments.
-    pub fn has_deltas(&self, vmid: &str, disk: usize) -> bool {
-        match self.vm_disk_id_by_vmid(vmid, disk) {
-            Ok(id) => self.has_disk_deltas(&id),
-            Err(_) => false,
-        }
+    /// Resize the pool disk attached at (vmid, disk) (adapter).
+    pub fn resize_disk(&self, vmid: &str, disk: usize, new_size: u64) -> Result<ResizeOutcome, String> {
+        let meta = self.read_meta(vmid)?;
+        let id = self.vm_disk_id(&meta, disk)?;
+        self.resize_disk_id(&id, new_size)
     }
 
-    // ---------- legacy layout migration (per-VM `vms/<id>/disk<N>.map` → pool disks) ----------
-
-    /// One-time migration of old per-VM disk maps (`vms/<vmid>/disk<N>.map` + delta logs) into
-    /// named pool disks, including the short-lived `source = vmid:disk` sharing layout.
-    fn migrate_legacy_disks(&self) -> Result<(), String> {
-        let vms = self.list_vms()?;
-        let legacy = |m: &VmMeta| m.disks.iter().any(|d| d.kind == DiskKind::Pool && d.disk.trim().is_empty());
-        if !vms.iter().any(legacy) {
-            return Ok(());
+    /// Resize a pool disk: grow = extend the map; shrink = drop out-of-range blocks.
+    /// Blocks are independent 64 KiB objects, so neither direction rewrites data
+    /// (a partially trimmed last block is rewritten once; dropped blocks become dead
+    /// objects for GC). Updates the pool disk meta (`size_mb`).
+    pub fn resize_disk_id(&self, id: &str, new_size: u64) -> Result<ResizeOutcome, String> {
+        let mut pd = self.read_disk(id)?;
+        let mut map = self.load_disk_map(id)?;
+        let old = map.size;
+        if new_size == 0 {
+            return Err("disk size must be > 0".into());
         }
-        // pass 1: give every legacy/vm-owned pool disk a pool disk object
-        // map (vmid, disk idx) -> existing or new pool disk id
-        let mut mapping: std::collections::HashMap<(String, usize), String> = std::collections::HashMap::new();
-        for m in &vms {
-            for (i, d) in m.disks.iter().enumerate() {
-                if d.kind != DiskKind::Pool {
-                    continue;
-                }
-                let legacy_own = d.disk.trim().is_empty() && (d.source.trim().is_empty() || d.mode.trim() == "clone");
-                if !legacy_own {
-                    continue;
-                }
-                let id = self.new_disk_id();
-                let dir = self.disk_dir(&id);
-                fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                let old_map = self.map_path(&m.id, i);
-                let new_map = self.disk_map_path(&id);
-                let size = if old_map.is_file() {
-                    fs::rename(&old_map, &new_map).map_err(|e| format!("move {}: {e}", old_map.display()))?;
-                    DiskMap::read_file(&new_map).map(|mp| mp.size).unwrap_or(d.size_mb * 1024 * 1024)
-                } else {
-                    let bytes = d.size_mb.max(1) * 1024 * 1024;
-                    DiskMap::new(bytes).write_file(&new_map)?;
-                    bytes
-                };
-                // move delta logs (disk<i>.delta-<seq>.log → disk0.delta-<seq>.log in the disk dir)
-                let vdir = self.vm_dir(&m.id);
-                if let Ok(rd) = fs::read_dir(&vdir) {
-                    let pfx = format!("disk{i}.delta-");
-                    for de in rd.flatten() {
-                        let name = de.file_name().to_string_lossy().to_string();
-                        if let Some(rest) = name.strip_prefix(&pfx) {
-                            let dst = dir.join(format!("disk0.delta-{rest}"));
-                            let _ = fs::rename(de.path(), dst);
-                        }
-                    }
-                }
-                let pd = PoolDisk {
-                    id: id.clone(),
-                    name: format!("{}-disk{i}", if m.name.trim().is_empty() { m.id.as_str() } else { m.name.trim() }),
-                    size_mb: size.div_ceil(1024 * 1024),
-                    created_unix: now_unix(),
-                    cloned_from: String::new(),
-                };
-                self.save_disk(&pd)?;
-                mapping.insert((m.id.clone(), i), id);
-            }
-        }
-        // pass 2: rewrite metas (attachments resolve legacy source refs into pool disk ids)
-        for m in &vms {
-            if !legacy(m) {
-                continue;
-            }
-            let mut nm = m.clone();
-            for (i, d) in nm.disks.iter_mut().enumerate() {
-                if d.kind != DiskKind::Pool || !d.disk.trim().is_empty() {
-                    continue;
-                }
-                let mode = d.mode.trim().to_string();
-                let src = d.source.trim().to_string();
-                let id = if src.is_empty() {
-                    mapping.get(&(m.id.clone(), i)).cloned().ok_or_else(|| format!("VM {} disk{i}: no migrated disk", m.id))?
-                } else if mode == "rw" || mode == "ro" {
-                    let (sv, si) = crate::vm::parse_source(&src).ok_or_else(|| format!("bad legacy source {src}"))?;
-                    let id = mapping.get(&(sv.clone(), si)).cloned().ok_or_else(|| format!("legacy source {sv}:{si} not found"))?;
-                    d.readonly = mode == "ro";
-                    id
-                } else {
-                    // pending clone: the map was already copied by materialize_clones; pass 1 made it a disk
-                    let id = mapping.get(&(m.id.clone(), i)).cloned().ok_or_else(|| format!("VM {} disk{i}: no migrated clone", m.id))?;
-                    if let Ok(mut pd) = self.read_disk(&id) {
-                        pd.cloned_from = d.cloned_from.clone();
-                        let _ = self.save_disk(&pd);
-                    }
-                    id
-                };
-                d.disk = id;
-                d.source.clear();
-                d.mode.clear();
-                d.cloned_from.clear();
-                if let Ok(pd) = self.read_disk(d.disk.trim()) {
-                    d.size_mb = pd.size_mb;
-                }
-            }
-            self.save_meta(&nm)?;
-            // snapshots: rewrite their meta copies the same way (maps stay disk<idx>.map)
-            if let Ok(rd) = fs::read_dir(self.snapshots_dir(&m.id)) {
-                for de in rd.flatten() {
-                    let sm = de.path().join("meta");
-                    if let Ok(mut smeta) = vm::load_meta(&sm) {
-                        let before = vm::to_toml(&smeta)?;
-                        for (i, d) in smeta.disks.iter_mut().enumerate() {
-                            if d.kind != DiskKind::Pool || !d.disk.trim().is_empty() {
-                                continue;
-                            }
-                            let mode = d.mode.trim().to_string();
-                            let src = d.source.trim().to_string();
-                            let id = if src.is_empty() {
-                                mapping.get(&(m.id.clone(), i)).cloned()
-                            } else if mode == "rw" || mode == "ro" {
-                                crate::vm::parse_source(&src).and_then(|(sv, si)| mapping.get(&(sv, si)).cloned())
-                            } else {
-                                mapping.get(&(m.id.clone(), i)).cloned()
-                            };
-                            if let Some(id) = id {
-                                d.readonly = mode == "ro";
-                                d.disk = id;
-                                d.source.clear();
-                                d.mode.clear();
-                                d.cloned_from.clear();
-                            }
-                        }
-                        let after = vm::to_toml(&smeta)?;
-                        if before != after {
-                            let _ = fsutil::atomic_write(&sm, after.as_bytes());
-                        }
+        let out = if new_size == old {
+            ResizeOutcome::Unchanged { size: old }
+        } else if new_size > old {
+            // if the old size ended inside a block, that block object is shorter than a full
+            // block; pad it with zeros to the new full block length
+            if old % map::BLOCK_BYTES != 0 {
+                let last = old / map::BLOCK_BYTES;
+                if let Some(h) = map.get(last) {
+                    let mut full = self.objects.get(&h).map_err(|e| e.to_string())?;
+                    let new_blen = ((new_size - last * map::BLOCK_BYTES).min(map::BLOCK_BYTES)) as usize;
+                    if full.len() < new_blen {
+                        full.resize(new_blen, 0);
+                        let nh = self.objects.put(&full).map_err(|e| e.to_string())?;
+                        map.set(last, Some(nh));
                     }
                 }
             }
-        }
-        let _ = fsutil::sync_dir(&self.disks_dir());
-        Ok(())
+            map.size = new_size;
+            map.validate()?;
+            map.write_file(&self.disk_map_path(id))?;
+            ResizeOutcome::Grown { from: old, to: new_size }
+        } else {
+            let keep = new_size.div_ceil(map::BLOCK_BYTES);
+            let before = map.blocks.len();
+            map.blocks.retain(|&(b, _)| b < keep);
+            let dropped = before - map.blocks.len();
+            // trim the last block if the new size ends inside it
+            let last = keep - 1;
+            let want = new_size - last * map::BLOCK_BYTES;
+            if want < map::BLOCK_BYTES {
+                if let Some(h) = map.get(last) {
+                    let full = self.objects.get(&h).map_err(|e| e.to_string())?;
+                    let trimmed = &full[..want as usize];
+                    if crate::fsutil::all_zero(trimmed) {
+                        map.set(last, None);
+                    } else {
+                        let nh = self.objects.put(trimmed).map_err(|e| e.to_string())?;
+                        map.set(last, Some(nh));
+                    }
+                }
+            }
+            map.size = new_size;
+            map.validate()?;
+            map.write_file(&self.disk_map_path(id))?;
+            ResizeOutcome::Shrunk { from: old, to: new_size, blocks_dropped: dropped }
+        };
+        pd.size_mb = new_size.div_ceil(1024 * 1024);
+        self.save_disk(&pd)?;
+        Ok(out)
     }
 
     pub fn auto_gc_if_needed(&self, cfg: &AutoGcConfig) -> Result<Option<gc::GcReport>, String> {
         if !cfg.auto_gc {
-            return Ok(None);
-        }
-        // flat mode: GC = compaction, which copies every live record into fresh segment files
-        // (rewrites all live data). Never run that automatically after a VM stops — reclaiming
-        // space in flat mode is an explicit Pool-tab action.
-        if self.is_flat() {
             return Ok(None);
         }
         let _lock = match fsutil::PoolLock::try_exclusive(&self.data_dir) {
@@ -819,58 +672,21 @@ impl Pool {
 
     // ---------- stats ----------
 
-    /// Compute pool stats: referenced set from live maps + snapshot maps, store scan, delta
-    /// sizes, per-VM attribution and dedup/compression figures.
+    /// Compute pool stats: referenced objects from every pool disk map + snapshot map,
+    /// store scan, per-disk attribution and dedup/compression figures.
     pub fn stats(&self) -> Result<PoolStats, String> {
         use std::collections::HashMap;
-        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-        enum RefKey {
-            Obj(object::Hash),
-            Rec(u64, u64),
-        }
         let mut st = PoolStats::default();
         let vms = self.list_vms()?;
         st.vm_count = vms.len() as u64;
-        let mut sizes: HashMap<RefKey, u64> = HashMap::new();
-        let mut logical_by_key: HashMap<RefKey, u64> = HashMap::new();
-        if self.is_flat() {
-            let mut seg_total: u64 = 0;
-            let mut seg_rec_bytes: u64 = 0;
-            for (id, path, filesize) in self.segs.list() {
-                seg_total += filesize;
-                let (recs, _) = seg::scan_records(&path).map_err(|e| format!("scan {}: {e}", path.display()))?;
-                for (off, span, llen, zero) in recs {
-                    seg_rec_bytes += span;
-                    if !zero {
-                        let k = RefKey::Rec(id, off);
-                        sizes.insert(k, span);
-                        logical_by_key.insert(k, llen);
-                    }
-                }
-            }
-            st.objects_bytes = seg_total;
-            // bytes not part of any parsed record (torn tail / padding) are dead space
-            st.dead_bytes += seg_total.saturating_sub(seg_rec_bytes);
-        } else {
-            for (h, sz) in self.objects.list() {
-                sizes.insert(RefKey::Obj(h), sz);
-            }
-            st.objects_bytes = sizes.values().sum();
+        let mut sizes: HashMap<object::Hash, u64> = HashMap::new();
+        for (h, sz) in self.objects.list() {
+            sizes.insert(h, sz);
         }
-        let key_of = |e: &DiskMapExtent| -> RefKey {
-            match e.eref {
-                map::ExtentRef::Obj(h) => RefKey::Obj(h),
-                map::ExtentRef::Seg { seg: id, off, .. } => RefKey::Rec(id, off),
-            }
-        };
-        let mut refs: HashMap<RefKey, (u64, Vec<u32>)> = HashMap::new();
+        st.objects_bytes = sizes.values().sum();
         let disks = self.list_disks();
-        let mut per: Vec<DiskUsage> = disks
-            .iter()
-            .map(|d| DiskUsage { disk_id: d.id.clone(), name: d.name.clone(), ..Default::default() })
-            .collect();
+        let mut per: Vec<DiskUsage> = disks.iter().map(|d| DiskUsage { disk_id: d.id.clone(), name: d.name.clone(), ..Default::default() }).collect();
         let idx_of = |id: &str| disks.iter().position(|d| d.id == id);
-        // attachments per disk: "<vm name>:disk<i>" (+ " (ro)")
         for m in &vms {
             for i in Pool::pool_disks(m) {
                 if let Ok(id) = self.vm_disk_id(m, i) {
@@ -880,25 +696,33 @@ impl Pool {
                 }
             }
         }
+        // hash -> (plaintext block len, disks referencing it)
+        let mut refs: HashMap<object::Hash, (u64, Vec<u32>)> = HashMap::new();
+        let mut add_ref = |h: object::Hash, raw: u64, users: &[u32]| {
+            let ent = refs.entry(h).or_insert((raw, Vec::new()));
+            if raw > ent.0 {
+                ent.0 = raw;
+            }
+            for &u in users {
+                if !ent.1.contains(&u) {
+                    ent.1.push(u);
+                }
+            }
+        };
         for (pi, pd) in disks.iter().enumerate() {
             if let Ok(map) = self.load_disk_map(&pd.id) {
                 per[pi].logical = map.size;
-                per[pi].extents = map.extents.len() as u64;
+                per[pi].blocks = map.blocks.len() as u64;
                 st.logical += map.size;
-                for e in &map.extents {
-                    per[pi].referenced_raw += e.len;
-                    st.referenced_raw_bytes += e.len;
-                    let ent = refs.entry(key_of(e)).or_insert((e.len, Vec::new()));
-                    if !ent.1.contains(&(pi as u32)) {
-                        ent.1.push(pi as u32);
-                    }
+                for &(b, h) in &map.blocks {
+                    let raw = map.block_len(b);
+                    per[pi].referenced_raw += raw;
+                    st.referenced_raw_bytes += raw;
+                    add_ref(h, raw, &[pi as u32]);
                 }
             }
-            for (_, p) in self.disk_deltas(&pd.id) {
-                st.delta_bytes += fs::metadata(&p).map(|md| md.len()).unwrap_or(0);
-            }
         }
-        // snapshots pin objects; attribute them to the pool disk they were taken of
+        // snapshots pin objects; attribute them to the pool disk recorded in the snapshot meta
         for m in &vms {
             if let Ok(rd) = fs::read_dir(self.snapshots_dir(&m.id)) {
                 for de in rd.flatten() {
@@ -920,13 +744,9 @@ impl Pool {
                                 per[oi].snapshots += 1;
                             }
                             if let Ok(map) = DiskMap::read_file(&fe.path()) {
-                                for e in &map.extents {
-                                    let ent = refs.entry(key_of(e)).or_insert((e.len, Vec::new()));
-                                    if let Some(oi) = owner {
-                                        if !ent.1.contains(&(oi as u32)) {
-                                            ent.1.push(oi as u32);
-                                        }
-                                    }
+                                for &(b, h) in &map.blocks {
+                                    let raw = map.block_len(b);
+                                    add_ref(h, raw, &owner.map(|o| vec![o as u32]).unwrap_or_default());
                                 }
                             }
                         }
@@ -935,26 +755,24 @@ impl Pool {
             }
         }
         // attribution: exclusive -> the disk, shared -> split (remainder to first)
-        for (k, (raw, users)) in &refs {
-            let logical = logical_by_key.get(k).copied().unwrap_or(*raw);
-            st.unique_raw_bytes += logical;
-            let sz = sizes.get(k).copied().unwrap_or(0);
+        for (h, (raw, users)) in &refs {
+            st.unique_raw_bytes += *raw;
+            let sz = sizes.get(h).copied().unwrap_or(0);
             for &pi in users {
                 if let Some(u) = per.get_mut(pi as usize) {
-                    u.unique_raw += logical;
+                    u.unique_raw += *raw;
                 }
             }
-            let n = users.len();
-            if n == 0 {
+            if users.is_empty() {
                 continue;
             }
-            if n == 1 {
+            if users.len() == 1 {
                 st.exclusive_bytes += sz;
                 per[users[0] as usize].physical += sz;
             } else {
                 st.shared_bytes += sz;
-                let share = sz / n as u64;
-                let rem = sz % n as u64;
+                let share = sz / users.len() as u64;
+                let rem = sz % users.len() as u64;
                 for (idx, &pi) in users.iter().enumerate() {
                     if let Some(u) = per.get_mut(pi as usize) {
                         u.physical += share + if idx == 0 { rem } else { 0 };
@@ -962,16 +780,15 @@ impl Pool {
                 }
             }
         }
-        // dead items: stored items referenced by no map
-        for (k, sz) in &sizes {
+        // dead items: stored objects referenced by no map
+        for (h, sz) in &sizes {
             st.object_count += 1;
-            if !refs.contains_key(k) {
+            if !refs.contains_key(h) {
                 st.dead_count += 1;
                 st.dead_bytes += *sz;
             }
         }
-        st.physical = st.objects_bytes + st.delta_bytes;
-        st.live_raw_bytes = st.unique_raw_bytes;
+        st.physical = st.objects_bytes;
         st.per_disk = per;
         Ok(st)
     }
@@ -1008,21 +825,6 @@ impl Pool {
                 }
             }
         }
-        // stale deltas: write attachments fold them now; read-only ones cannot write the map
-        for (i, d) in meta.disks.iter().enumerate() {
-            if d.kind != DiskKind::Pool {
-                continue;
-            }
-            let id = d.disk.trim();
-            if d.readonly {
-                if self.has_disk_deltas(id) {
-                    let name = self.read_disk(id).map(|p| p.name).unwrap_or_else(|_| id.to_string());
-                    return Err(format!("disk{i} ('{name}') has unfolded deltas from a previous run; start it read-write once to fold them"));
-                }
-            } else {
-                self.fold_disk_id(id)?;
-            }
-        }
         let mut disks = Vec::new();
         for (i, d) in meta.disks.iter().enumerate() {
             if d.kind != DiskKind::Pool {
@@ -1030,19 +832,16 @@ impl Pool {
             }
             let id = d.disk.trim();
             let map = self.load_disk_map(id)?;
-            let export = format!("disk{i}");
             let ld = nbd::LiveDisk::new_mode(
-                export,
-                0,
+                format!("disk{i}"),
+                i,
                 map,
+                self.disk_map_path(id),
                 self.objects.clone(),
-                self.segs.clone(),
-                self.is_flat(),
                 nbd::FlushMode::parse(&meta.disk_flush),
-                self.disk_dir(id),
                 d.readonly,
             )
-            .map_err(|e| format!("open live delta for disk{i}: {e}"))?;
+            .map_err(|e| format!("open live disk{i}: {e}"))?;
             disks.push(ld);
         }
         let socket = self.data_dir.join("run").join(format!("{vmid}.nbd"));
@@ -1090,12 +889,35 @@ pub struct LiveVm {
 }
 
 impl LiveVm {
-    pub fn stop(mut self) {
-        self.server.stop();
+    /// Stop the NBD server and commit all dirty blocks (ignores errors; see stop_and_commit).
+    pub fn stop(self) {
+        let _ = self.stop_and_commit();
     }
+
+    /// Stop the NBD server and commit all dirty blocks; returns blocks written/cleared.
+    pub fn stop_and_commit(mut self) -> Result<u64, String> {
+        self.server.stop();
+        let mut total = 0u64;
+        let mut first_err: Option<String> = None;
+        for d in &self.disks {
+            match d.commit() {
+                Ok(n) => total += n,
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(total),
+        }
+    }
+
     pub fn flush_all(&self) {
         for d in &self.disks {
-            let _ = d.flush();
+            let _ = d.commit();
         }
     }
 }

@@ -48,11 +48,6 @@ impl Pool {
         let meta = self.read_meta(vmid)?;
         self.validate_attachments(&meta)?;
         self.ensure_snap_ok(&meta)?;
-        // fold any leftover deltas so the snapshot is complete
-        for d in Pool::pool_disks(&meta) {
-            let id = self.vm_disk_id(&meta, d)?;
-            self.fold_disk_id(&id)?;
-        }
         let sdir = self.snapshot_dir(vmid, name);
         if sdir.exists() {
             return Err(format!("snapshot '{name}' already exists"));
@@ -133,9 +128,6 @@ impl Pool {
             }
             let map = super::map::DiskMap::read_file(&sp)?;
             self.save_disk_map(&id, &map)?;
-            for (_, p) in self.disk_deltas(&id) {
-                let _ = fs::remove_file(p);
-            }
         }
         let _ = crate::fsutil::sync_dir(&self.disks_dir());
         Ok(())

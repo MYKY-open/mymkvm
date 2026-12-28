@@ -1,10 +1,9 @@
-//! End-to-end pool integration tests: live writes -> fold -> GC, dedup, snapshots,
-//! grow/shrink repack, import/export, crash recovery, and real qemu-io NBD client checks.
+//! End-to-end pool integration tests: write-back block cache -> commit -> GC, dedup,
+//! snapshots, resize, import/export, shared pool disks, real qemu-io NBD checks, offline trim.
 
+use mymkvm::pool::{Pool, ResizeOutcome};
 use mymkvm::paths::Paths;
-use mymkvm::pool::fold::ResizeOutcome;
-use mymkvm::pool::Pool;
-use mymkvm::vm::{DiskCfg, DiskKind, VmMeta};
+use mymkvm::vm::{DiskCfg, VmMeta};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -42,6 +41,22 @@ fn pattern(len: usize, seed: u8) -> Vec<u8> {
     out
 }
 
+fn rand_bytes(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed | 1;
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        for b in (x >> 32).to_le_bytes() {
+            if out.len() < len {
+                out.push(b);
+            }
+        }
+    }
+    out
+}
+
 fn read_disk(pool: &Pool, vmid: &str, disk: usize, off: u64, len: usize) -> Vec<u8> {
     let map = pool.load_map(vmid, disk).unwrap();
     let mut buf = vec![0u8; len];
@@ -49,85 +64,93 @@ fn read_disk(pool: &Pool, vmid: &str, disk: usize, off: u64, len: usize) -> Vec<
     buf
 }
 
-/// Drive live writes through a real NBD server + a minimal client, then stop, fold, verify.
+/// Write through the live NBD disk and commit on stop.
+fn write_committed(pool: &Pool, vmid: &str, disk: usize, writes: &[(u64, &[u8])]) {
+    let live = pool.start_live(vmid).unwrap();
+    let ld = live.disks[disk].clone();
+    for (off, data) in writes {
+        ld.write(*off, data).unwrap();
+    }
+    drop(ld);
+    live.stop();
+}
+
+/// Buffered write-back: nothing hits the object store until commit (guest FLUSH / stop / cap).
 #[test]
-fn live_writes_fold_and_gc() {
+fn write_back_buffers_until_commit_then_gc_sweeps() {
     let (_p, pool) = setup("live");
     let m = mkvm(&pool, "aaaa0001", 8);
     let live = pool.start_live("aaaa0001").unwrap();
-    let sock = live.socket.clone();
-    // a tiny raw NBD write via qemu-io if available, else direct LiveDisk API
     let ld = live.disks[0].clone();
     ld.write(4096, &pattern(8192, 3)).unwrap();
     ld.write(100_000, b"middle").unwrap();
     ld.zero(5000, 100).unwrap();
-    // delta bytes exist on disk now
-    assert!(pool.has_deltas("aaaa0001", 0));
-    let st = pool.stats().unwrap();
-    assert!(st.delta_bytes > 0, "delta should hold live writes");
-    live.flush_all();
+    // still buffered: no objects written, map on disk untouched
+    assert_eq!(pool.objects.list().len(), 0, "writes must not touch the object store before commit");
+    assert!(ld.dirty_bytes() > 0);
+    assert_eq!(pool.stats().unwrap().objects_bytes, 0);
+    // reads see the buffered data
+    let cache = mymkvm::pool::cache::ChunkCache::new(1 << 20);
+    let mut b = vec![0u8; 8192];
+    ld.read(4096, &mut b, &cache).unwrap();
+    assert_eq!(&b[..904], &pattern(8192, 3)[..904]);
+    assert!(b[904..1004].iter().all(|&x| x == 0));
+    // commit on stop
+    drop(ld);
     live.stop();
-
-    // fold
-    let rep = pool.fold_vm("aaaa0001").unwrap();
-    assert_eq!(rep.disks.len(), 1);
-    assert_eq!(rep.disks[0].records, 3);
-    assert!(!pool.has_deltas("aaaa0001", 0));
-    // verify content
+    assert!(pool.objects.list().len() > 0, "commit must write objects");
     let got = read_disk(&pool, "aaaa0001", 0, 4096, 8192);
     let want = pattern(8192, 3);
     assert_eq!(&got[..904], &want[..904], "prefix before zeroed range");
-    assert!(got[904..1004].iter().all(|&b| b == 0), "trimmed range zero");
+    assert!(got[904..1004].iter().all(|&x| x == 0), "trimmed range zero");
     assert_eq!(&got[1004..], &want[1004..], "suffix after zeroed range");
     assert_eq!(read_disk(&pool, "aaaa0001", 0, 100_000, 6), b"middle");
-    // map size preserved
     assert_eq!(pool.load_map("aaaa0001", 0).unwrap().size, 8 * 1024 * 1024);
 
-    // deleting the VM keeps the pool disk; deleting the pool disk makes the objects dead -> GC sweeps
-    let before = pool.stats().unwrap();
-    assert!(before.dead_bytes == 0);
-    pool.delete_vm("aaaa0001").unwrap();
-    assert_eq!(pool.stats().unwrap().dead_bytes, 0, "pool disk survives VM deletion");
-    pool.delete_disk(&m.disks[0].disk).unwrap();
-    let after_del = pool.stats().unwrap();
-    assert!(after_del.dead_bytes > 0);
-    assert!(after_del.gc_recommended());
+    // overwrite the same region: old block objects become dead -> GC sweeps them
+    write_committed(&pool, "aaaa0001", 0, &[(4096, &pattern(8192, 9))]);
+    let st = pool.stats().unwrap();
+    assert!(st.dead_bytes > 0, "overwritten blocks are dead: {}", st.dead_bytes);
+    assert!(st.gc_recommended());
     let g = pool.gc().unwrap();
     assert!(g.swept_objects > 0);
-    assert_eq!(g.swept_bytes, after_del.dead_bytes);
-    let post = pool.stats().unwrap();
-    assert_eq!(post.dead_bytes, 0);
-    assert_eq!(post.object_count, 0);
-    assert_eq!(post.physical, 0);
-    assert_eq!(pool.manifest.generation + 1, g.generation);
-    let _ = sock;
+    assert_eq!(g.swept_bytes, st.dead_bytes);
+    assert_eq!(pool.stats().unwrap().dead_bytes, 0);
+    // content after GC is the new pattern
+    assert_eq!(read_disk(&pool, "aaaa0001", 0, 4096, 8192), pattern(8192, 9));
+
+    // deleting the pool disk makes all its objects dead -> GC empties the store
+    pool.delete_vm("aaaa0001").unwrap();
+    assert_eq!(pool.stats().unwrap().dead_bytes, 0, "pool disk keeps objects alive");
+    pool.delete_disk(&m.disks[0].disk).unwrap();
+    pool.gc().unwrap();
+    assert_eq!(pool.stats().unwrap().object_count, 0);
+    assert_eq!(pool.stats().unwrap().physical, 0);
 }
 
-/// Cross-VM dedup: identical content in two VMs lands as one set of objects.
+/// Identical blocks across disks dedup to one object; all-zero blocks store nothing.
 #[test]
-fn cross_vm_dedup_and_shift_resync() {
+fn block_dedup_and_zero_blocks() {
     let (_p, pool) = setup("dedup");
-    mkvm(&pool, "aaaa0010", 4);
-    mkvm(&pool, "aaaa0011", 4);
-    let data = pattern(3 * 1024 * 1024, 7);
-    // vm A: import data at offset 0
-    pool.import_raw_reader("aaaa0010", 0, &mut data.as_slice()).unwrap();
-    let objs_a = pool.stats().unwrap().object_count;
-    let bytes_a = pool.stats().unwrap().objects_bytes;
-    assert!(objs_a > 4);
-
-    // vm B: same data shifted by 12345 bytes (content-defined boundaries resync)
-    let mut shifted = vec![0xEEu8; 12345];
-    shifted.extend_from_slice(&data);
-    pool.import_raw_reader("aaaa0011", 0, &mut shifted.as_slice()).unwrap();
+    let a = mkvm(&pool, "bbbb0010", 8);
+    let b = mkvm(&pool, "bbbb0011", 8);
+    let shared = rand_bytes(256 << 10, 42);
+    write_committed(&pool, &a.id, 0, &[(0, &shared)]);
+    let objs_a = pool.objects.list().len();
+    assert_eq!(objs_a, 4, "256 KiB random = 4 distinct blocks");
+    // identical data in another VM: dedup -> no new objects
+    write_committed(&pool, &b.id, 0, &[(0, &shared)]);
+    assert_eq!(pool.objects.list().len(), objs_a, "identical blocks are stored once");
+    // zero blocks: clearing a block stores nothing
+    write_committed(&pool, &a.id, 0, &[(64 << 10, &vec![0u8; 64 << 10])]);
+    assert_eq!(pool.load_map(&a.id, 0).unwrap().blocks.len(), 3);
     let st = pool.stats().unwrap();
-    // second import should add almost nothing (only the head chunk is new)
-    let added = st.object_count - objs_a;
-    assert!(added <= 2, "expected near-full dedup after shift, new objects={added}");
-    assert!(st.objects_bytes < bytes_a + 512 * 1024);
-    assert!(st.ratio() > 2.0, "dedup+zero-skip ratio too low: {}", st.ratio());
+    assert!(st.dedup_ratio() > 1.5, "dedup ratio {}", st.dedup_ratio());
+    assert!(st.shared_bytes > 0 && st.exclusive_bytes > 0);
+    let _ = b;
 }
 
+/// Snapshot create / rollback / clone / delete; snapshots pin objects.
 #[test]
 fn snapshots_create_rollback_clone_delete() {
     let (_p, pool) = setup("snap");
@@ -139,82 +162,77 @@ fn snapshots_create_rollback_clone_delete() {
     assert!(pool.snapshot_create("bbbb0001", "clean").is_err(), "duplicate name rejected");
     assert!(pool.snapshot_create("bbbb0001", "../bad").is_err());
 
-    // overwrite disk content
+    // overwrite disk content and gc
     let data2 = pattern(1024 * 1024, 42);
     pool.import_raw_reader("bbbb0001", 0, &mut data2.as_slice()).unwrap();
     assert_eq!(read_disk(&pool, "bbbb0001", 0, 0, 100), data2[..100].to_vec());
-
-    // snapshot pins old objects through GC
     let g = pool.gc().unwrap();
     assert!(g.kept_objects > 0);
-    // still untouched after GC
     assert_eq!(read_disk(&pool, "bbbb0001", 0, 0, 100), data2[..100].to_vec());
 
     // rollback restores original
     pool.snapshot_rollback("bbbb0001", "clean").unwrap();
     assert_eq!(read_disk(&pool, "bbbb0001", 0, 0, 100), data[..100].to_vec());
 
-    // clone into a new VM
+    // clone into a new VM (new pool disk from the snapshot map; objects shared)
     let clone = pool.snapshot_clone("bbbb0001", "clean", "bbbb0002", "clone-vm").unwrap();
     assert_eq!(clone.id, "bbbb0002");
-    assert_eq!(clone.name, "clone-vm");
     assert_eq!(read_disk(&pool, "bbbb0002", 0, 0, 100), data[..100].to_vec());
+    let clone_disk = clone.disks[0].disk.clone();
 
-    // overwrite the original again so only snapshot+clone pin the old data
+    // overwrite original again; delete clone VM+disk so only the snapshot pins old data
     pool.import_raw_reader("bbbb0001", 0, &mut data2.as_slice()).unwrap();
-    // deleting the clone VM + its cloned pool disk leaves the snapshot pinning the old objects
-    let clone_disk = pool.read_meta("bbbb0002").unwrap().disks[0].disk.clone();
     pool.delete_vm("bbbb0002").unwrap();
     pool.delete_disk(&clone_disk).unwrap();
     let before = pool.stats().unwrap();
-    assert!(before.dead_bytes == 0, "snapshot still pins old data");
-    // delete snapshot -> old objects become dead -> GC sweeps them
     pool.snapshot_delete("bbbb0001", "clean").unwrap();
     let after = pool.stats().unwrap();
     assert!(after.dead_bytes > before.dead_bytes, "snapshot deletion should unpin objects");
     pool.gc().unwrap();
     assert_eq!(pool.stats().unwrap().dead_bytes, 0);
-    // current content is still data2
     assert_eq!(read_disk(&pool, "bbbb0001", 0, 0, 100), data2[..100].to_vec());
-
-    let list = pool.snapshot_list("bbbb0001");
-    assert!(list.is_empty());
+    assert!(pool.snapshot_list("bbbb0001").is_empty());
 }
 
+/// Grow/shrink are metadata+drop operations (no data rewrite); partial last block trims.
 #[test]
-fn grow_and_shrink_full_repack() {
+fn grow_and_shrink_blocks() {
     let (_p, pool) = setup("resize");
-    mkvm(&pool, "cccc0001", 4);
-    let head = pattern(1024 * 1024, 1);
-    pool.import_raw_reader("cccc0001", 0, &mut head.as_slice()).unwrap();
+    let m = mkvm(&pool, "cccc0001", 4);
+    let did = m.disks[0].disk.clone();
+    let data = pattern(3 << 20, 7);
+    write_committed(&pool, "cccc0001", 0, &[(0, &data)]);
 
-    // grow 4 MiB -> 8 MiB (instant, zeros beyond)
-    let out = pool.resize_disk("cccc0001", 0, 8 * 1024 * 1024).unwrap();
-    assert_eq!(out, ResizeOutcome::Grown { from: 4 * 1024 * 1024, to: 8 * 1024 * 1024 });
-    assert!(read_disk(&pool, "cccc0001", 0, 6 * 1024 * 1024, 4096).iter().all(|&b| b == 0));
-    assert_eq!(read_disk(&pool, "cccc0001", 0, 0, 64), head[..64].to_vec());
+    // grow 4 -> 8 MiB: data intact, new tail reads zero
+    let out = pool.resize_disk("cccc0001", 0, 8 << 20).unwrap();
+    assert_eq!(out, ResizeOutcome::Grown { from: 4 << 20, to: 8 << 20 });
+    assert_eq!(pool.read_disk(&did).unwrap().size_mb, 8);
+    assert_eq!(read_disk(&pool, "cccc0001", 0, 0, 1024), data[..1024].to_vec());
+    assert!(read_disk(&pool, "cccc0001", 0, 6 << 20, 4096).iter().all(|&b| b == 0));
 
-    // write data into the grown area
-    let tail = pattern(512 * 1024, 2);
-    let mut full = vec![0u8; 6 * 1024 * 1024];
-    full[..1024 * 1024].copy_from_slice(&head);
-    full[5 * 1024 * 1024..5 * 1024 * 1024 + tail.len()].copy_from_slice(&tail);
-    pool.import_raw_reader("cccc0001", 0, &mut full.as_slice()).unwrap();
-    // shrink back to 5.5 MiB: repacks [0, 5.5MiB)
-    let new_size = 5 * 1024 * 1024 + 512 * 1024;
+    // shrink 8 -> 2 MiB + 1000 bytes: drops blocks beyond, trims the partial last block
+    let new_size = (2 << 20) + 1000;
     let out = pool.resize_disk("cccc0001", 0, new_size).unwrap();
-    assert!(matches!(out, ResizeOutcome::Repacked { to, .. } if to == new_size));
-    let map = pool.load_map("cccc0001", 0).unwrap();
-    assert_eq!(map.size, new_size);
-    map.validate().unwrap();
-    assert_eq!(read_disk(&pool, "cccc0001", 0, 0, 64), head[..64].to_vec());
-    assert_eq!(read_disk(&pool, "cccc0001", 0, 5 * 1024 * 1024, 512 * 1024), tail);
-    // GC reclaims the dead objects from the repack
-    let before_gc = pool.stats().unwrap();
+    match out {
+        ResizeOutcome::Shrunk { from, to, blocks_dropped } => {
+            assert_eq!((from, to), (8 << 20, new_size));
+            assert!(blocks_dropped > 0, "blocks beyond the new end must be dropped");
+        }
+        other => panic!("expected shrunk, got {other:?}"),
+    }
+    // content below the new size is untouched (incl. the trimmed partial last block)
+    assert_eq!(read_disk(&pool, "cccc0001", 0, 0, new_size as usize), data[..new_size as usize].to_vec());
+    // grow back: the old tail is gone (zero), not resurrected; the padded partial block reads fine
+    pool.resize_disk("cccc0001", 0, 4 << 20).unwrap();
+    assert_eq!(read_disk(&pool, "cccc0001", 0, 0, new_size as usize), data[..new_size as usize].to_vec());
+    let tail = read_disk(&pool, "cccc0001", 0, new_size, 4096);
+    assert!(tail.iter().all(|&b| b == 0), "bytes after the trimmed point are zero: {tail:?}");
+    // unchanged resize is a no-op
+    assert_eq!(pool.resize_disk("cccc0001", 0, 4 << 20).unwrap(), ResizeOutcome::Unchanged { size: 4 << 20 });
+    // dropped blocks are dead objects -> GC reclaims
+    assert!(pool.stats().unwrap().dead_bytes > 0);
     pool.gc().unwrap();
-    let after_gc = pool.stats().unwrap();
-    assert!(after_gc.dead_bytes == 0);
-    assert!(after_gc.physical <= before_gc.physical);
+    assert_eq!(pool.stats().unwrap().dead_bytes, 0);
 }
 
 #[test]
@@ -223,7 +241,6 @@ fn import_export_raw_and_qcow2() {
     mkvm(&pool, "dddd0001", 4);
     let data = pattern(2 * 1024 * 1024, 5);
 
-    // raw import via file
     let src = p.images().join("src.raw");
     fs::write(&src, &data).unwrap();
     let qimg = mymkvm::pool::img::resolve_qemu_img(&p.data);
@@ -231,7 +248,6 @@ fn import_export_raw_and_qcow2() {
     assert_eq!(rep.size, data.len() as u64);
     assert_eq!(read_disk(&pool, "dddd0001", 0, 0, 1024), data[..1024].to_vec());
 
-    // export raw
     let out_raw = p.images().join("out.raw");
     pool.export_disk("dddd0001", 0, &out_raw, false, &qimg).unwrap();
     let back = fs::read(&out_raw).unwrap();
@@ -239,12 +255,10 @@ fn import_export_raw_and_qcow2() {
     assert_eq!(&back[..data.len()], &data[..]);
     assert!(back[data.len()..].iter().all(|&b| b == 0));
 
-    // qcow2 roundtrip (needs qemu-img on PATH)
     if Command::new(&qimg).arg("--version").output().map(|o| o.status.success()).unwrap_or(false) {
         let out_q = p.images().join("out.qcow2");
         pool.export_disk("dddd0001", 0, &out_q, true, &qimg).unwrap();
         assert!(out_q.is_file());
-        // import the qcow2 into a second VM
         mkvm(&pool, "dddd0002", 4);
         let r2 = pool.import_disk("dddd0002", 0, &out_q, &qimg).unwrap();
         assert_eq!(r2.size, 4 * 1024 * 1024);
@@ -255,38 +269,27 @@ fn import_export_raw_and_qcow2() {
 #[test]
 fn shared_disks_clone_attach_ro_and_locks() {
     let (_p, pool) = setup("share");
-    // A: attach its own named pool disk 'root'
+    // A: attach its own named pool disk 'base-root'
     let a_disk = pool.create_disk("base-root", 8).unwrap();
     let mut a = VmMeta::new_default("aaaa1001".into(), "vm-a".into(), "x86_64".into());
     a.disks = vec![DiskCfg::attach(a_disk.id.clone())];
     pool.create_vm(&a).unwrap();
-    // put known content into the pool disk
-    {
-        let live = pool.start_live(&a.id).unwrap();
-        live.disks[0].write(4096, &pattern(8192, 5)).unwrap();
-        live.stop();
-        pool.fold_vm(&a.id).unwrap();
-    }
+    write_committed(&pool, &a.id, 0, &[(4096, &pattern(8192, 5))]);
     let a_before = read_disk(&pool, &a.id, 0, 4096, 8192);
 
-    // --- pool-level clone: instant map copy, independent afterwards ---
+    // --- pool-level clone: map copy, independent afterwards ---
     let b_disk = pool.clone_disk(&a_disk.id, "clone-of-root").unwrap();
     assert_eq!(b_disk.cloned_from, "base-root");
     let mut b = VmMeta::new_default("aaaa1002".into(), "vm-b".into(), "x86_64".into());
     b.disks = vec![DiskCfg::attach(b_disk.id.clone())];
     pool.create_vm(&b).unwrap();
     assert_eq!(read_disk(&pool, &b.id, 0, 4096, 8192), a_before, "clone starts with source content");
-    {
-        let live = pool.start_live(&b.id).unwrap();
-        live.disks[0].write(65536, &pattern(4096, 9)).unwrap();
-        live.stop();
-        pool.fold_vm(&b.id).unwrap();
-    }
+    write_committed(&pool, &b.id, 0, &[(65536, &pattern(4096, 9))]);
     assert_eq!(read_disk(&pool, &a.id, 0, 4096, 8192), a_before, "source unchanged by clone writes");
     assert_eq!(read_disk(&pool, &b.id, 0, 65536, 4096), pattern(4096, 9));
     assert!(read_disk(&pool, &a.id, 0, 65536, 4096).iter().all(|&x| x == 0));
 
-    // --- same pool disk attached to two VMs: C read-write (exclusive), D read-only (shared) ---
+    // --- same pool disk attached to two VMs: C rw (exclusive), D ro (shared) ---
     let mut c = VmMeta::new_default("aaaa1003".into(), "vm-c".into(), "x86_64".into());
     c.disks = vec![DiskCfg::attach(a_disk.id.clone())];
     pool.create_vm(&c).unwrap();
@@ -294,28 +297,22 @@ fn shared_disks_clone_attach_ro_and_locks() {
     d.disks = vec![DiskCfg::attach(a_disk.id.clone())];
     d.disks[0].readonly = true;
     pool.create_vm(&d).unwrap();
-    let users = pool.disk_attached_by(&a_disk.id);
-    assert_eq!(users.len(), 3, "A, C, D attach the disk: {users:?}");
-    // duplicate attach in one VM is refused
+    assert_eq!(pool.disk_attached_by(&a_disk.id).len(), 3);
     let mut dup = c.clone();
     dup.disks.push(DiskCfg::attach(a_disk.id.clone()));
     assert!(pool.validate_attachments(&dup).is_err());
-    // snapshots refused while the disk is shared with other VMs / read-only attached
-    assert!(pool.snapshot_create(&a.id, "s1").is_err());
-    // deleting an attached pool disk is refused
-    assert!(pool.delete_disk(&a_disk.id).is_err());
+    assert!(pool.snapshot_create(&a.id, "s1").is_err(), "snapshot refused while disk is shared");
+    assert!(pool.delete_disk(&a_disk.id).is_err(), "attached pool disk cannot be deleted");
 
     let live_c = pool.start_live(&c.id).unwrap();
     live_c.disks[0].write(131072, &pattern(4096, 7)).unwrap();
-    // while C holds the disk exclusively: A, another writer C and ro-attach D must all fail
     assert!(pool.start_live(&a.id).is_err(), "second writer blocked");
     assert!(pool.start_live(&c.id).is_err(), "same VM twice blocked");
     assert!(pool.start_live(&d.id).is_err(), "ro attach blocked while a writer holds the disk");
-    live_c.stop();
-    pool.fold_vm(&c.id).unwrap();
+    live_c.stop(); // commits
     assert_eq!(read_disk(&pool, &a.id, 0, 131072, 4096), pattern(4096, 7), "writes through C land on the shared pool disk");
 
-    // --- read-only attach: several readers concurrently, writes rejected, writers blocked ---
+    // --- read-only attach: several readers concurrently, writes rejected ---
     let live_d = pool.start_live(&d.id).unwrap();
     let mut d2 = VmMeta::new_default("aaaa1005".into(), "vm-d2".into(), "x86_64".into());
     d2.disks = vec![DiskCfg::attach(a_disk.id.clone())];
@@ -330,180 +327,93 @@ fn shared_disks_clone_attach_ro_and_locks() {
     live_d.stop();
     live_d2.stop();
 
-    // --- deleting the VM keeps its pool disk; GC keeps disk content; disk deletable once detached ---
+    // --- deleting the VM keeps its pool disk; GC keeps disk content ---
     pool.delete_vm(&a.id).unwrap();
     pool.gc().unwrap();
     assert_eq!(read_disk(&pool, &c.id, 0, 131072, 4096), pattern(4096, 7), "pool disk survives VM deletion + GC");
-    assert_eq!(read_disk(&pool, &b.id, 0, 65536, 4096), pattern(4096, 9), "clone intact after source VM deleted");
-    // detach from C, D, D2 then delete the disk
+    assert_eq!(read_disk(&pool, &b.id, 0, 65536, 4096), pattern(4096, 9));
     pool.delete_vm(&c.id).unwrap();
     pool.delete_vm(&d.id).unwrap();
     pool.delete_vm(&d2.id).unwrap();
     pool.delete_disk(&a_disk.id).unwrap();
     pool.gc().unwrap();
     assert_eq!(read_disk(&pool, &b.id, 0, 4096, 8192), a_before, "clone keeps its base after original disk deleted + GC");
-    let _ = fs::remove_dir_all(&pool.data_dir);
 }
 
 #[test]
-fn legacy_layout_migrates_to_named_pool_disks() {
-    use mymkvm::pool::map::DiskMap;
-    let (p, pool) = setup("legacy");
-    // craft an old-layout VM: vms/aaaa9001/{meta,disk0.map} with meta lacking disk ids
-    let vdir = pool.vm_dir("aaaa9001");
-    fs::create_dir_all(vdir.join("snapshots/s0")).unwrap();
-    let legacy_meta = "id = \"aaaa9001\"\nname = \"legacy\"\narch = \"x86_64\"\nram_mb = 256\nvcpus = 1\ndisks = [{ kind = \"pool\", size_mb = 4 }]\n";
-    fs::write(vdir.join("meta"), legacy_meta).unwrap();
-    let map = DiskMap::new(4 * 1024 * 1024);
-    map.write_file(&vdir.join("disk0.map")).unwrap();
-    // snapshot copy from the old layout
-    map.write_file(&vdir.join("snapshots/s0/disk0.map")).unwrap();
-    fs::write(vdir.join("snapshots/s0/meta"), legacy_meta).unwrap();
-    // second legacy VM attaching the first one's disk read-only (old `source = vmid:idx` layout)
-    let vdir2 = pool.vm_dir("aaaa9002");
-    fs::create_dir_all(&vdir2).unwrap();
-    let legacy_meta2 = "id = \"aaaa9002\"\nname = \"legacy2\"\narch = \"x86_64\"\nram_mb = 256\nvcpus = 1\ndisks = [{ kind = \"pool\", size_mb = 4, source = \"aaaa9001:0\", mode = \"ro\" }]\n";
-    fs::write(vdir2.join("meta"), legacy_meta2).unwrap();
-    drop(pool);
-    // re-open triggers migration
-    let pool = Pool::open_or_init(&p.data).unwrap();
-    let disks = pool.list_disks();
-    assert_eq!(disks.len(), 1, "one pool disk created: {disks:?}");
-    assert_eq!(disks[0].name, "legacy-disk0");
-    assert_eq!(disks[0].size_mb, 4);
-    let a = pool.read_meta("aaaa9001").unwrap();
-    let b = pool.read_meta("aaaa9002").unwrap();
-    assert_eq!(a.disks[0].disk, disks[0].id);
-    assert!(a.disks[0].source.is_empty() && a.disks[0].mode.is_empty());
-    assert_eq!(b.disks[0].disk, disks[0].id, "legacy source ref resolved to the same pool disk");
-    assert!(b.disks[0].readonly, "ro attach preserved");
-    assert!(!vdir.join("disk0.map").exists(), "old per-VM map moved into the pool disk dir");
-    assert_eq!(pool.disk_attached_by(&disks[0].id).len(), 2);
-    // snapshot meta rewritten to reference the pool disk; rollback works
-    let smeta = mymkvm::vm::load_meta(&vdir.join("snapshots/s0/meta")).unwrap();
-    assert_eq!(smeta.disks[0].disk, disks[0].id);
-    // delete the legacy VM: disk survives (still attached to the second VM)
-    pool.delete_vm("aaaa9001").unwrap();
-    assert!(pool.delete_disk(&disks[0].id).is_err());
-    let _ = fs::remove_dir_all(&p.data);
+fn second_start_live_is_refused() {
+    let (_p, pool) = setup("runlock");
+    let _m = mkvm(&pool, "aaaa0009", 8);
+    let l1 = pool.start_live("aaaa0009").unwrap();
+    let e = match pool.start_live("aaaa0009") {
+        Ok(_) => panic!("second start_live must be refused"),
+        Err(e) => e,
+    };
+    assert!(e.contains("already running"), "unexpected error: {e}");
+    l1.stop();
+    let l2 = pool.start_live("aaaa0009").unwrap();
+    l2.stop();
 }
 
 #[test]
-fn gc_refuses_while_lock_held_and_crash_leftover_deltas_fold() {
-    let (p, pool) = setup("crash");
-    mkvm(&pool, "eeee0001", 4);
-    // simulate a crash: live writer writes, we never fold, server dies abruptly
-    let live = pool.start_live("eeee0001").unwrap();
-    live.disks[0].write(0, b"survives crash").unwrap();
-    live.flush_all();
-    // do NOT fold; just stop the server (simulates QEMU/mymkvm death)
-    live.stop();
-    assert!(pool.has_deltas("eeee0001", 0));
-
-    // next boot: start_live folds leftovers before serving
-    let live2 = pool.start_live("eeee0001").unwrap();
-    // read through live overlay -> base map
-    let cache = mymkvm::pool::cache::ChunkCache::new(1 << 20);
-    let mut buf = [0u8; 14];
-    live2.disks[0].read(0, &mut buf, &cache).unwrap();
-    assert_eq!(&buf, b"survives crash");
-    live2.stop();
-
-    // exclusive lock semantics: gc refuses while a shared lock is held
+fn gc_refuses_while_pool_lock_held() {
+    let (p, pool) = setup("lock");
+    let _m = mkvm(&pool, "aaaa0030", 4);
+    write_committed(&pool, "aaaa0030", 0, &[(0, &pattern(64 << 10, 1))]);
     let sh = mymkvm::fsutil::PoolLock::shared(&p.data).unwrap();
-    assert!(pool.gc().is_err(), "gc must refuse while VM/shared lock active");
+    assert!(pool.gc().is_err(), "GC must refuse while a shared pool lock is held");
     drop(sh);
     pool.gc().unwrap();
 }
 
-/// Real QEMU's NBD client (qemu-io) against our hand-rolled server.
 #[test]
 fn qemu_io_speaks_our_nbd() {
     if Command::new("qemu-io").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
         eprintln!("qemu-io not available, skipping");
         return;
     }
-    let (p, pool) = setup("qio");
+    let (_p, pool) = setup("qio");
     mkvm(&pool, "ffff0001", 4);
     let live = pool.start_live("ffff0001").unwrap();
     let sock = live.socket.clone();
     let url = format!("nbd+unix:///disk0?socket={}", sock.display());
 
-    // qemu-img sees the right virtual size
     let info = Command::new("qemu-img").args(["info", "--output=json", &url]).output().unwrap();
     assert!(info.status.success(), "qemu-img info failed: {}", String::from_utf8_lossy(&info.stderr));
     let j: serde_json::Value = serde_json::from_slice(&info.stdout).unwrap();
     assert_eq!(j["virtual-size"].as_u64().unwrap(), 4 * 1024 * 1024);
 
-    // qemu-io writes, reads back, flushes, discards
     let out = Command::new("qemu-io")
         .args([
-            "-f",
-            "raw",
-            &url,
-            "-c",
-            "write -P 0xab 0 1M",
-            "-c",
-            "read -P 0xab 0 1M",
-            "-c",
-            "write -P 0xcd 512k 4k",
-            "-c",
-            "read -P 0xcd 512k 4k",
-            "-c",
-            "flush",
-            "-c",
-            "discard 0 64k",
-            "-c",
-            "read -P 0 0 64k",
+            "-f", "raw", &url,
+            "-c", "write -P 0xab 0 1M",
+            "-c", "read -P 0xab 0 1M",
+            "-c", "write -P 0xcd 512k 4k",
+            "-c", "read -P 0xcd 512k 4k",
+            "-c", "flush",
+            "-c", "discard 0 64k",
+            "-c", "read -P 0 0 64k",
+            "-c", "read -P 0xab 64k 448k",
         ])
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "qemu-io failed.\nstdout: {stdout}\nstderr: {stderr}");
-    assert!(stdout.contains("Pattern verification failed") == false, "pattern mismatch: {stdout}");
+    assert!(!stdout.contains("Pattern verification failed"), "pattern mismatch: {stdout}");
     assert!(stdout.contains("read 1048576/1048576 bytes"), "read 1M expected:\n{stdout}");
 
-    live.stop();
-    let rep = pool.fold_vm("ffff0001").unwrap();
-    assert!(rep.new_objects > 0);
-    // folded content: 0..64k zeroed by discard, rest 0xab, 512k..516k 0xcd
+    live.stop(); // commits the dirty buffer
     let got = read_disk(&pool, "ffff0001", 0, 0, 1024 * 1024);
     assert!(got[..65536].iter().all(|&b| b == 0), "discard range must be zero");
     assert!(got[65536..512 * 1024].iter().all(|&b| b == 0xab));
     assert!(got[512 * 1024..512 * 1024 + 4096].iter().all(|&b| b == 0xcd));
     assert!(got[512 * 1024 + 4096..1024 * 1024].iter().all(|&b| b == 0xab));
-    // garbage beyond 1M is zero
     assert!(read_disk(&pool, "ffff0001", 0, 1024 * 1024, 4096).iter().all(|&b| b == 0));
-
-    // export via qemu-img from NBD? (self-contained: just make sure pool is consistent)
     pool.gc().unwrap();
     assert_eq!(pool.stats().unwrap().dead_bytes, 0);
-    let _ = p;
 }
 
-/// Torn tail record (crash mid-write) is ignored; earlier records still fold.
-#[test]
-fn torn_delta_tail_is_tolerated() {
-    let (_p, pool) = setup("torn");
-    mkvm(&pool, "abcd0001", 4);
-    let live = pool.start_live("abcd0001").unwrap();
-    live.disks[0].write(0, b"good record").unwrap();
-    live.flush_all();
-    live.stop();
-    // append junk to the segment file
-    let did = pool.read_meta("abcd0001").unwrap().disks[0].disk.clone();
-    let seg = pool.disk_deltas(&did)[0].1.clone();
-    let mut f = fs::OpenOptions::new().append(true).open(&seg).unwrap();
-    use std::io::Write;
-    f.write_all(b"\x01\x02\x03partial-garbage").unwrap();
-    drop(f);
-    let rep = pool.fold_vm("abcd0001").unwrap();
-    assert!(rep.torn_bytes > 0);
-    assert_eq!(read_disk(&pool, "abcd0001", 0, 0, 11), b"good record".to_vec());
-}
-
-/// Multi-disk VM: independent maps + independent NBD exports.
 #[test]
 fn multi_disk_vm() {
     let (_p, pool) = setup("multidisk");
@@ -521,15 +431,67 @@ fn multi_disk_vm() {
     live.disks[0].write(0, b"zero").unwrap();
     live.disks[1].write(0, b"one!").unwrap();
     live.stop();
-    pool.fold_vm("1234abcd").unwrap();
     assert_eq!(read_disk(&pool, "1234abcd", 0, 0, 4), b"zero".to_vec());
     assert_eq!(read_disk(&pool, "1234abcd", 1, 0, 4), b"one!".to_vec());
-    // export name lookup through the NBD LIST option is covered by qemu-io test
 }
 
-#[allow(dead_code)]
-fn _t(_: DiskKind, _: PathBuf) {}
+/// Auto-GC: sweeps dead objects when above threshold and no VM holds the pool.
+#[test]
+fn auto_gc_respects_threshold_busy_and_disabled() {
+    use mymkvm::pool::AutoGcConfig;
+    let (p, pool) = setup("autogc");
+    let vm = "aaaa0010";
+    let _m = mkvm(&pool, vm, 32);
+    write_committed(&pool, vm, 0, &[(0, &pattern(4 << 20, 1))]);
+    write_committed(&pool, vm, 0, &[(0, &pattern(4 << 20, 2))]);
+    let st = pool.stats().unwrap();
+    assert!(st.dead_bytes > 1 << 20, "expected dead objects, got {}", st.dead_bytes);
 
+    assert!(pool.auto_gc_if_needed(&AutoGcConfig { auto_gc: true, threshold_mb: 100_000 }).unwrap().is_none());
+    assert!(pool.auto_gc_if_needed(&AutoGcConfig { auto_gc: false, threshold_mb: 1 }).unwrap().is_none());
+    let sh = mymkvm::fsutil::PoolLock::shared(&p.data).unwrap();
+    assert!(pool.auto_gc_if_needed(&AutoGcConfig { auto_gc: true, threshold_mb: 1 }).unwrap().is_none(), "must skip while a VM holds the shared lock");
+    drop(sh);
+    let g = pool
+        .auto_gc_if_needed(&AutoGcConfig { auto_gc: true, threshold_mb: 1 })
+        .unwrap()
+        .expect("auto-GC should run");
+    assert!(g.swept_objects > 0, "expected swept objects");
+    assert!(pool.stats().unwrap().dead_bytes < 1 << 20, "dead bytes should be gone");
+}
+
+/// Stats breakdown: per-disk attribution adds up, dedup/shared/exclusive accounting is sane.
+#[test]
+fn stats_breakdown_and_dedup_accounting() {
+    let (_p, pool) = setup("statsbd");
+    let m1 = mkvm(&pool, "aaaa0020", 16);
+    let m2 = mkvm(&pool, "aaaa0021", 16);
+    let shared = pattern(2 << 20, 5);
+    // highly compressible but every 64 KiB block distinct (so block dedup keeps them unique)
+    let only1: Vec<u8> = (0..(1 << 20)).map(|i| if (i & 0xfff) < 16 { ((i >> 12) % 251) as u8 } else { 0xAB }).collect();
+    write_committed(&pool, "aaaa0020", 0, &[(0, &shared), (4 << 20, &only1)]);
+    write_committed(&pool, "aaaa0021", 0, &[(0, &shared)]);
+    let st = pool.stats().unwrap();
+    assert!(st.referenced_raw_bytes >= 2 * (2 << 20) + (1 << 20), "referenced {}", st.referenced_raw_bytes);
+    assert!(st.unique_raw_bytes <= st.referenced_raw_bytes);
+    assert!(st.shared_bytes > 0, "shared objects expected: {:?}", st.shared_bytes);
+    assert!(st.exclusive_bytes > 0, "exclusive objects expected");
+    assert!(st.dedup_ratio() > 1.0, "dedup ratio {}", st.dedup_ratio());
+    assert!(st.compression_ratio() > 1.1, "compression {}", st.compression_ratio());
+    let d1 = st.per_disk.iter().find(|d| d.disk_id == m1.disks[0].disk).unwrap();
+    let d2 = st.per_disk.iter().find(|d| d.disk_id == m2.disks[0].disk).unwrap();
+    assert_eq!(d1.logical, 16 << 20);
+    assert_eq!(d1.blocks, 48, "2 MiB shared + 1 MiB extra = 48 blocks of 64 KiB");
+    assert_eq!(d1.attached_by.len(), 1, "one VM attaches it: {:?}", d1.attached_by);
+    assert!(d1.physical > d2.physical, "disk1 {} should exceed disk2 {}", d1.physical, d2.physical);
+    let sum: u64 = st.per_disk.iter().map(|d| d.physical).sum();
+    assert_eq!(sum, st.exclusive_bytes + st.shared_bytes, "attribution must add up");
+    let _d_un = pool.create_disk("spare", 4).unwrap();
+    let st2 = pool.stats().unwrap();
+    let du = st2.per_disk.iter().find(|d| d.name == "spare").unwrap();
+    assert!(du.attached_by.is_empty(), "unattached disk listed with no attachments");
+    assert_eq!(du.logical, 4 << 20);
+}
 
 // ---------- offline host-side trim (NTFS / ext4 / FAT32 / exFAT / partitions) ----------
 
@@ -543,7 +505,7 @@ fn tmp_path(name: &str) -> PathBuf {
     p
 }
 
-/// Write a full disk image into a pool VM disk (through the live path) and fold it.
+/// Write a full disk image into a pool VM disk (through the live path) and commit it.
 fn pool_put_raw(pool: &Pool, vmid: &str, bytes: &[u8]) {
     let live = pool.start_live(vmid).unwrap();
     let ld = live.disks[0].clone();
@@ -552,7 +514,6 @@ fn pool_put_raw(pool: &Pool, vmid: &str, bytes: &[u8]) {
     }
     drop(ld);
     live.stop();
-    pool.fold_vm(vmid).unwrap();
 }
 
 /// Read the whole logical disk back out of the pool.
@@ -564,7 +525,8 @@ fn pool_get_raw(pool: &Pool, vmid: &str) -> Vec<u8> {
 }
 
 fn extent_bytes(pool: &Pool, vmid: &str) -> u64 {
-    pool.load_map(vmid, 0).unwrap().extents.iter().map(|e| e.len).sum()
+    let m = pool.load_map(vmid, 0).unwrap();
+    m.blocks.iter().map(|&(b, _)| m.block_len(b)).sum()
 }
 
 /// Overwrite every block that `debugfs testb` reports as free with garbage, so the image looks
@@ -812,425 +774,3 @@ fn trim_inside_mbr_partition() {
     let _ = fs::remove_file(&fsimg);
 }
 
-/// A VM can only have one live instance (GUI or CLI launcher): the run lock refuses the second.
-#[test]
-fn second_start_live_is_refused() {
-    let (_p, pool) = setup("runlock");
-    let _m = mkvm(&pool, "aaaa0009", 8);
-    let l1 = pool.start_live("aaaa0009").unwrap();
-    let e = match pool.start_live("aaaa0009") {
-        Ok(_) => panic!("second start_live must be refused"),
-        Err(e) => e,
-    };
-    assert!(e.contains("already running"), "unexpected error: {e}");
-    l1.stop();
-    let l2 = pool.start_live("aaaa0009").unwrap();
-    l2.stop();
-}
-
-/// Auto-GC: runs after fold when dead objects exceed the threshold and no VM holds the pool.
-#[test]
-fn auto_gc_respects_threshold_busy_and_disabled() {
-    use mymkvm::pool::AutoGcConfig;
-    let (p, pool) = setup("autogc");
-    let vm = "aaaa0010";
-    let _m = mkvm(&pool, vm, 32);
-    let live = pool.start_live(vm).unwrap();
-    let ld = live.disks[0].clone();
-    ld.write(0, &pattern(4 << 20, 1)).unwrap();
-    drop(ld);
-    live.stop();
-    pool.fold_vm(vm).unwrap();
-    // overwrite the same range with different content -> fold -> old objects become dead
-    let live = pool.start_live(vm).unwrap();
-    let ld = live.disks[0].clone();
-    ld.write(0, &pattern(4 << 20, 2)).unwrap();
-    drop(ld);
-    live.stop();
-    pool.fold_vm(vm).unwrap();
-    let st = pool.stats().unwrap();
-    assert!(st.dead_bytes > 1 << 20, "expected dead objects, got {}", st.dead_bytes);
-
-    // below threshold / disabled / pool busy -> skipped silently
-    assert!(pool.auto_gc_if_needed(&AutoGcConfig { auto_gc: true, threshold_mb: 100_000 }).unwrap().is_none());
-    assert!(pool.auto_gc_if_needed(&AutoGcConfig { auto_gc: false, threshold_mb: 1 }).unwrap().is_none());
-    let sh = mymkvm::fsutil::PoolLock::shared(&p.data).unwrap();
-    assert!(pool.auto_gc_if_needed(&AutoGcConfig { auto_gc: true, threshold_mb: 1 }).unwrap().is_none(), "must skip while a VM holds the shared lock");
-    drop(sh);
-
-    // idle + above threshold -> runs and sweeps
-    let g = pool
-        .auto_gc_if_needed(&AutoGcConfig { auto_gc: true, threshold_mb: 1 })
-        .unwrap()
-        .expect("auto-GC should run");
-    assert!(g.swept_objects > 0, "expected swept objects");
-    assert!(pool.stats().unwrap().dead_bytes < 1 << 20, "dead bytes should be gone");
-}
-
-/// Stats breakdown: per-VM attribution adds up, dedup/shared/exclusive accounting is sane.
-#[test]
-fn stats_breakdown_and_dedup_accounting() {
-    let (_p, pool) = setup("statsbd");
-    let m1 = mkvm(&pool, "aaaa0020", 16);
-    let m2 = mkvm(&pool, "aaaa0021", 16);
-    let shared = pattern(2 << 20, 5);
-    let only1 = vec![0xABu8; 1 << 20]; // highly compressible -> tests compression_ratio too
-    for (vm, extra) in [("aaaa0020", Some(&only1[..])), ("aaaa0021", None)] {
-        let live = pool.start_live(vm).unwrap();
-        let ld = live.disks[0].clone();
-        ld.write(0, &shared).unwrap();
-        if let Some(e) = extra {
-            ld.write(4 << 20, e).unwrap();
-        }
-        drop(ld);
-        live.stop();
-        pool.fold_vm(vm).unwrap();
-    }
-    let st = pool.stats().unwrap();
-    // 2 MiB shared written by both VMs is referenced twice through the maps
-    assert!(st.referenced_raw_bytes >= 2 * (2 << 20) + (1 << 20), "referenced {}", st.referenced_raw_bytes);
-    assert!(st.unique_raw_bytes <= st.referenced_raw_bytes);
-    assert!(st.shared_bytes > 0, "shared objects expected: {:?}", st.shared_bytes);
-    assert!(st.exclusive_bytes > 0, "exclusive objects expected");
-    assert!(st.dedup_ratio() > 1.0, "dedup ratio {}", st.dedup_ratio());
-    assert!(st.compression_ratio() > 1.05, "compression {}", st.compression_ratio());
-    let d1 = st.per_disk.iter().find(|d| d.disk_id == m1.disks[0].disk).unwrap();
-    let d2 = st.per_disk.iter().find(|d| d.disk_id == m2.disks[0].disk).unwrap();
-    assert_eq!(d1.logical, 16 << 20);
-    assert_eq!(d1.extents, st.per_disk.iter().find(|d| d.disk_id == m1.disks[0].disk).unwrap().extents);
-    assert_eq!(d1.attached_by.len(), 1, "one VM attaches it: {:?}", d1.attached_by);
-    assert!(d1.physical > d2.physical, "disk1 {} should exceed disk2 {}", d1.physical, d2.physical);
-    // attribution adds up exactly: exclusive + shared split across disks
-    let sum: u64 = st.per_disk.iter().map(|d| d.physical).sum();
-    assert_eq!(sum, st.exclusive_bytes + st.shared_bytes, "attribution must add up");
-    // unattached disks are still attributed (not dead)
-    let _d_un = pool.create_disk("spare", 4).unwrap();
-    let st2 = pool.stats().unwrap();
-    let du = st2.per_disk.iter().find(|d| d.name == "spare").unwrap();
-    assert!(du.attached_by.is_empty(), "unattached disk listed with no attachments");
-    assert_eq!(du.logical, 4 << 20);
-}
-
-#[test]
-fn flat_qemu_io_speaks_our_nbd() {
-    if Command::new("qemu-io").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
-        eprintln!("qemu-io not available, skipping");
-        return;
-    }
-    let (_p, pool) = setup_flat("qioflat");
-    mkvm(&pool, "ffff0010", 8);
-    let live = pool.start_live("ffff0010").unwrap();
-    let sock = live.socket.clone();
-    let url = format!("nbd+unix:///disk0?socket={}", sock.display());
-    let out = Command::new("qemu-io")
-        .args([
-            "-f", "raw", &url,
-            "-c", "write -P 0xab 0 1M",
-            "-c", "read -P 0xab 0 1M",
-            "-c", "write -P 0xcd 512k 4k",
-            "-c", "read -P 0xcd 512k 4k",
-            "-c", "flush",
-            "-c", "discard 0 64k",
-            "-c", "read -P 0 0 64k",
-            "-c", "read -P 0xab 64k 448k",
-        ])
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "qemu-io failed.\nstdout: {stdout}\nstderr: {stderr}");
-    assert!(!stdout.contains("Pattern verification failed"), "pattern mismatch: {stdout}");
-    live.stop();
-    pool.fold_vm("ffff0010").unwrap();
-    let got = read_disk(&pool, "ffff0010", 0, 0, 1024 * 1024);
-    assert!(got[..65536].iter().all(|&b| b == 0), "discard range must be zero");
-    assert!(got[65536..512 * 1024].iter().all(|&b| b == 0xab));
-    assert!(got[512 * 1024..512 * 1024 + 4096].iter().all(|&b| b == 0xcd));
-    assert!(got[512 * 1024 + 4096..1024 * 1024].iter().all(|&b| b == 0xab));
-    let _ = _p;
-}
-
-#[test]
-fn flat_auto_gc_skipped_compaction_is_manual() {
-    use mymkvm::pool::AutoGcConfig;
-    let (_p, pool) = setup_flat("flatagc");
-    mkvm(&pool, "fa9c0001", 8);
-    // write + overwrite + fold -> some records become dead
-    {
-        let live = pool.start_live("fa9c0001").unwrap();
-        live.disks[0].write(0, &rand_bytes(2 << 20, 7)).unwrap();
-        live.stop();
-    }
-    pool.fold_vm("fa9c0001").unwrap();
-    {
-        let live = pool.start_live("fa9c0001").unwrap();
-        live.disks[0].write(0, &rand_bytes(2 << 20, 9)).unwrap();
-        live.stop();
-    }
-    pool.fold_vm("fa9c0001").unwrap();
-    let st = pool.stats().unwrap();
-    assert!(st.dead_bytes > 0, "overwritten records are dead: {}", st.dead_bytes);
-    // auto-GC must be skipped in flat mode (compaction would rewrite live data), even with a tiny threshold
-    let cfg = AutoGcConfig { auto_gc: true, threshold_mb: 1 };
-    assert!(pool.auto_gc_if_needed(&cfg).unwrap().is_none(), "flat mode must not auto-compact");
-    assert_eq!(pool.stats().unwrap().dead_bytes, st.dead_bytes, "no compaction happened");
-    // explicit GC compacts and reclaims
-    let g = pool.gc().unwrap();
-    assert!(g.swept_bytes > 0, "compaction reclaimed dead records: {g:?}");
-    assert_eq!(pool.stats().unwrap().dead_bytes, 0);
-    let got = read_disk(&pool, "fa9c0001", 0, 0, 2 << 20);
-    assert_eq!(got, rand_bytes(2 << 20, 9), "live content preserved by compaction");
-}
-
-// ---------- flat pool mode (append-only segments, no dedup, ~1x writes) ----------
-
-fn setup_flat(name: &str) -> (Paths, Pool) {
-    let d = std::env::temp_dir().join(format!("mymkvm-it-{name}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&d);
-    let p = Paths::from_data(&d);
-    p.create_all().unwrap();
-    let pool = Pool::open_or_init_mode(&p.data, Some("flat")).unwrap();
-    (p, pool)
-}
-
-fn rand_bytes(len: usize, seed: u64) -> Vec<u8> {
-    let mut x = seed | 1;
-    let mut out = Vec::with_capacity(len);
-    while out.len() < len {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        for b in (x >> 32).to_le_bytes() {
-            if out.len() < len {
-                out.push(b);
-            }
-        }
-    }
-    out
-}
-
-use mymkvm::pool::map::ExtentRef;
-
-#[test]
-fn flat_live_write_fold_compress_and_compaction() {
-    let (_p, pool) = setup_flat("flat1");
-    let vmid = "f1a70001";
-    let _m = mkvm(&pool, vmid, 16);
-    let comp = vec![0x41u8; 2 << 20];
-    let rand = rand_bytes(1 << 20, 0x1234_5678_9abc_def0);
-    {
-        let live = pool.start_live(vmid).unwrap();
-        let ld = live.disks[0].clone();
-        ld.write(0, &comp).unwrap();
-        ld.write(2 << 20, &rand).unwrap();
-        ld.write(3 << 20, &vec![0u8; 4096]).unwrap(); // all-zero -> not stored
-        // live read-back through the overlay (compressed records)
-        let cache = mymkvm::pool::cache::ChunkCache::new(1 << 20);
-        let mut b = vec![0u8; 8192];
-        ld.read(100, &mut b, &cache).unwrap();
-        assert!(b.iter().all(|&x| x == 0x41));
-        ld.read((2 << 20) + 4096, &mut b[..4096], &cache).unwrap();
-        assert_eq!(&b[..4096], &rand[4096..8192]);
-        drop(ld);
-        live.stop(); // crash-style: fold happens below
-    }
-    assert!(pool.has_deltas(vmid, 0));
-    let rep = pool.fold_vm(vmid).unwrap();
-    assert_eq!(rep.disks.len(), 1);
-    assert!(!pool.has_deltas(vmid, 0), "deltas must be consumed");
-    let map = pool.load_map(vmid, 0).unwrap();
-    assert!(map.extents.iter().all(|e| matches!(e.eref, ExtentRef::Seg { .. })), "flat map must reference segments");
-    let seg_bytes: u64 = pool.segs.list().iter().map(|(_, _, s)| *s).sum();
-    // 2 MiB of 0x41 compresses to ~nothing, 1 MiB random stays ~1 MiB -> far below the 3 MiB written
-    assert!(seg_bytes < (2 << 20), "segment bytes {seg_bytes} should be much smaller than 3 MiB written");
-
-    let mut got = vec![0u8; 16 << 20];
-    map.read(&pool.backing(), 0, &mut got).unwrap();
-    assert_eq!(&got[..2 << 20], &comp[..]);
-    assert_eq!(&got[2 << 20..3 << 20], &rand[..]);
-    assert!(got[3 << 20..].iter().all(|&v| v == 0));
-
-    let st = pool.stats().unwrap();
-    assert!((st.dedup_ratio() - 1.0).abs() < 0.05, "flat has no dedup: {}", st.dedup_ratio());
-    assert!(st.compression_ratio() > 1.5, "compression {}", st.compression_ratio());
-
-    // overwrite a slice in the middle of the first record -> split extents, new record appended
-    let patch = vec![0x42u8; 64 * 1024];
-    {
-        let live = pool.start_live(vmid).unwrap();
-        let ld = live.disks[0].clone();
-        ld.write(8192, &patch).unwrap();
-        drop(ld);
-        live.stop();
-    }
-    pool.fold_vm(vmid).unwrap();
-    let map2 = pool.load_map(vmid, 0).unwrap();
-    let mut got2 = vec![0u8; 16 << 20];
-    map2.read(&pool.backing(), 0, &mut got2).unwrap();
-    assert_eq!(&got2[8192..8192 + patch.len()], &patch[..]);
-    assert_eq!(&got2[..8192], &comp[..8192]);
-    assert_eq!(&got2[8192 + patch.len()..2 << 20], &comp[8192 + patch.len()..2 << 20]);
-
-    // overwrite the whole 1 MiB random region -> the first random record becomes dead; compaction frees it
-    let rand2 = rand_bytes(1 << 20, 0xfeed_face_dead_beef);
-    {
-        let live = pool.start_live(vmid).unwrap();
-        let ld = live.disks[0].clone();
-        ld.write(2 << 20, &rand2).unwrap();
-        drop(ld);
-        live.stop();
-    }
-    pool.fold_vm(vmid).unwrap();
-    let before: u64 = pool.segs.list().iter().map(|(_, _, s)| *s).sum();
-    let g = pool.gc().unwrap();
-    assert!(g.swept_bytes > 0, "compaction should free the dead record");
-    let after: u64 = pool.segs.list().iter().map(|(_, _, s)| *s).sum();
-    assert!(after < before, "segment bytes {before} -> {after}");
-    let map3 = pool.load_map(vmid, 0).unwrap();
-    let mut got3 = vec![0u8; 16 << 20];
-    map3.read(&pool.backing(), 0, &mut got3).unwrap();
-    assert_eq!(&got3[2 << 20..3 << 20], &rand2[..]);
-    assert_eq!(&got3[8192..8192 + patch.len()], &patch[..]);
-}
-
-#[test]
-fn flat_snapshot_rollback_and_compaction_pins() {
-    let (_p, pool) = setup_flat("flat2");
-    let vmid = "f1a70002";
-    let _m = mkvm(&pool, vmid, 8);
-    let a = rand_bytes(1 << 20, 11);
-    let b = rand_bytes(256 * 1024, 22);
-    {
-        let live = pool.start_live(vmid).unwrap();
-        live.disks[0].write(0, &a).unwrap();
-        live.stop();
-    }
-    pool.fold_vm(vmid).unwrap();
-    pool.snapshot_create(vmid, "base").unwrap();
-    {
-        let live = pool.start_live(vmid).unwrap();
-        live.disks[0].write(0, &b).unwrap();
-        live.stop();
-    }
-    pool.fold_vm(vmid).unwrap();
-    let read0 = |pool: &Pool| {
-        let mut got = vec![0u8; 1 << 20];
-        pool.load_map(vmid, 0).unwrap().read(&pool.backing(), 0, &mut got).unwrap();
-        got
-    };
-    let now = read0(&pool);
-    assert_eq!(&now[..b.len()], &b[..]);
-    assert_eq!(&now[b.len()..], &a[b.len()..]);
-    // compaction must keep snapshot-referenced records alive
-    pool.gc().unwrap();
-    let after_gc = read0(&pool);
-    assert_eq!(&after_gc[..b.len()], &b[..]);
-    // rollback restores the snapshot content (a) and old record is still readable
-    pool.snapshot_rollback(vmid, "base").unwrap();
-    let rolled = read0(&pool);
-    assert_eq!(&rolled[..], &a[..]);
-    // a later compaction can now drop the no-longer referenced b record
-    let g = pool.gc().unwrap();
-    let _ = g;
-    let rolled2 = read0(&pool);
-    assert_eq!(&rolled2[..], &a[..]);
-}
-
-#[test]
-fn flat_import_export_resize_and_clone() {
-    let (_p, pool) = setup_flat("flat3");
-    let vmid = "f1a70003";
-    let _m = mkvm(&pool, vmid, 8);
-    let data = rand_bytes(3 << 20, 33);
-    let imp = pool.import_raw_reader(vmid, 0, &mut data.as_slice()).unwrap();
-    assert!(imp.size >= 3 << 20);
-    let mut got = vec![0u8; 8 << 20];
-    pool.load_map(vmid, 0).unwrap().read(&pool.backing(), 0, &mut got).unwrap();
-    assert_eq!(&got[..3 << 20], &data[..]);
-    assert!(got[3 << 20..].iter().all(|&x| x == 0));
-    // export raw to a file
-    let out = std::env::temp_dir().join(format!("mymkvm-flat-export-{}.raw", std::process::id()));
-    let _ = fs::remove_file(&out);
-    let size = pool.export_disk(vmid, 0, &out, false, std::path::Path::new("qemu-img")).unwrap();
-    assert_eq!(size, 8 << 20);
-    assert_eq!(&fs::read(&out).unwrap()[..3 << 20], &data[..]);
-    let _ = fs::remove_file(&out);
-    // grow: instant
-    match pool.resize_disk(vmid, 0, 16 << 20).unwrap() {
-        ResizeOutcome::Grown { from, to } => {
-            assert_eq!((from, to), (8 << 20, 16 << 20));
-        }
-        _ => panic!("expected Grown"),
-    }
-    // shrink: flat repack into fresh segments, data preserved
-    match pool.resize_disk(vmid, 0, 2 << 20).unwrap() {
-        ResizeOutcome::Repacked { from, to, objects_written } => {
-            assert_eq!((from, to), (16 << 20, 2 << 20));
-            assert!(objects_written > 0);
-        }
-        _ => panic!("expected Repacked"),
-    }
-    let mut got = vec![0u8; 2 << 20];
-    pool.load_map(vmid, 0).unwrap().read(&pool.backing(), 0, &mut got).unwrap();
-    assert_eq!(&got[..], &data[..2 << 20]);
-    // snapshot clone shares records with the source VM
-    pool.snapshot_create(vmid, "s").unwrap();
-    let newm = pool.snapshot_clone(vmid, "s", "f1a70004", "clone").unwrap();
-    assert_eq!(newm.id, "f1a70004");
-    let mut gotc = vec![0u8; 2 << 20];
-    pool.load_map("f1a70004", 0).unwrap().read(&pool.backing(), 0, &mut gotc).unwrap();
-    assert_eq!(gotc, got);
-    let st = pool.stats().unwrap();
-    assert!(st.shared_bytes > 0, "clone shares records with the source VM");
-    pool.gc().unwrap();
-    let mut gotc2 = vec![0u8; 2 << 20];
-    pool.load_map("f1a70004", 0).unwrap().read(&pool.backing(), 0, &mut gotc2).unwrap();
-    assert_eq!(gotc2, got);
-}
-
-#[test]
-fn flat_crash_leftover_deltas_fold_on_next_start() {
-    let (_p, pool) = setup_flat("flat4");
-    let vmid = "f1a70005";
-    let _m = mkvm(&pool, vmid, 8);
-    let data = rand_bytes(64 * 1024, 44);
-    {
-        let live = pool.start_live(vmid).unwrap();
-        live.disks[0].write(0, &data).unwrap();
-        // crash: no fold
-        live.stop();
-    }
-    assert!(pool.has_deltas(vmid, 0));
-    // next boot folds leftovers before serving
-    let live = pool.start_live(vmid).unwrap();
-    // leftover delta was folded into a segment on start (fresh empty delta replaces it)
-    let cache = mymkvm::pool::cache::ChunkCache::new(1 << 20);
-    let mut b = vec![0u8; data.len()];
-    live.disks[0].read(0, &mut b, &cache).unwrap();
-    assert_eq!(b, data);
-    live.stop();
-    pool.fold_vm(vmid).unwrap();
-    let mut got = vec![0u8; 8 << 20];
-    pool.load_map(vmid, 0).unwrap().read(&pool.backing(), 0, &mut got).unwrap();
-    assert_eq!(&got[..data.len()], &data[..]);
-    assert!(got[data.len()..].iter().all(|&x| x == 0));
-}
-
-#[test]
-fn set_mode_only_when_empty() {
-    let d = std::env::temp_dir().join(format!("mymkvm-it-mode-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&d);
-    let p = Paths::from_data(&d);
-    p.create_all().unwrap();
-    let mut pool = Pool::open_or_init(&p.data).unwrap();
-    assert_eq!(pool.manifest.mode, "chunked");
-    pool.set_mode_if_empty("flat").unwrap();
-    assert!(pool.is_flat());
-    // reload from disk keeps the chosen mode
-    let pool2 = Pool::open_or_init(&p.data).unwrap();
-    assert_eq!(pool2.manifest.mode, "flat");
-    mkvm(&pool2, "aaaa0090", 8);
-    let mut pool3 = pool2.clone();
-    assert!(pool3.set_mode_if_empty("chunked").is_err(), "non-empty pool must refuse mode change");
-    let _ = fs::remove_dir_all(&d);
-}
