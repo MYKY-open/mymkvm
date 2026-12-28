@@ -175,7 +175,7 @@ impl App {
         let show_preflight = !preflight::visible_warnings(&preflight, &prefs).is_empty();
         let disks = pool.list_disks();
 
-        let app = App {
+        let mut app = App {
             vms: pool.list_vms().unwrap_or_default(),
             selected: None,
             draft: None,
@@ -228,6 +228,8 @@ impl App {
             pool,
         };
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        // kick off the initial pool stats scan so the Pool tab is populated right away
+        app.refresh_stats_async();
         Ok(app)
     }
 
