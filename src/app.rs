@@ -1344,16 +1344,9 @@ impl App {
                                     ui.small(self.paths.logs().join(format!("{vmid}-serial.log")).display().to_string());
                                 }
                                 "window" => {
-                                    ui.small("opens a second QEMU window with the serial console (click it to type)");
+                                    ui.small("opens a second QEMU window with the serial console");
                                 }
-                                _ => {
-                                    if !matches!(d.arch.as_str(), "x86_64" | "i386") {
-                                        ui.colored_label(
-                                            egui::Color32::from_rgb(240, 200, 120),
-                                            "non-x86 guests often only print to the serial console (e.g. arm64/riscv Debian installers): pick 'window (vc)' or 'log to file' to see it",
-                                        );
-                                    }
-                                }
+                                _ => {}
                             }
                         });
                         ui.end_row();
