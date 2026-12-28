@@ -2481,6 +2481,383 @@ impl App {
 
         // --- First-run pool mode chooser ---
         if self.ask_pool_mode {
+            let mut pick: Option<&'static str> = None;
+            egui::Window::new("Choose pool storage mode")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .default_width(820.0)
+                .show(ctx, |ui| {
+                    ui.label("This pool is empty. Pick how all VM disk data will be stored in it.");
+                    ui.colored_label(
+                        egui::Color32::from_rgb(240, 200, 120),
+                        "The choice is permanent: it is written into the pool manifest and cannot be changed later without a new pool.",
+                    );
+                    ui.add_space(8.0);
+                    let cols = [
+                        (
+                            "chunked",
+                            "chunked — content-addressed with dedup",
+                            [
+                                "Guest writes are split into content-defined chunks, hashed, zstd-compressed and stored once per unique chunk.",
+                                "Dedup: identical data across different disks, clones and snapshots is stored only once.",
+                                "Snapshots and disk clones stay cheap; only changed chunks exist on disk.",
+                                "Fold re-chunks the changed regions and writes new objects: roughly 1.5-2x bytes written per guest byte.",
+                                "GC sweeps objects no map references anymore; free space returns to the filesystem.",
+                                "Best fit: SSD/HDD storage, several VMs or clones of similar systems, frequent snapshots.",
+                            ],
+                            "Use chunked mode",
+                        ),
+                        (
+                            "flat",
+                            "flat — append-only, write once",
+                            [
+                                "Guest writes are appended as zstd-compressed records to segment files; nothing is re-chunked or rewritten.",
+                                "Fold only commits the map, so writes land about once (lowest write amplification).",
+                                "No dedup: the same data written by two disks is stored twice (compression still applies per record).",
+                                "No chunk-level reclaim: GC compacts segments by copying still-live records into fresh files.",
+                                "Snapshots still work (maps are copied); clones copy the map and then share nothing.",
+                                "Best fit: USB sticks / write-sensitive or slow storage, one-off OS installs.",
+                            ],
+                            "Use flat mode",
+                        ),
+                    ];
+                    ui.columns(2, |cols_ui| {
+                        for (slot, (mode, title, bullets, button)) in cols_ui.iter_mut().zip(cols.iter()) {
+                            egui::Frame::group(slot.style()).show(slot, |ui| {
+                                ui.set_min_width(370.0);
+                                ui.heading(*title);
+                                ui.add_space(4.0);
+                                for b in bullets {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label("-");
+                                        ui.label(*b);
+                                    });
+                                    ui.add_space(2.0);
+                                }
+                                ui.add_space(4.0);
+                                if ui.button(*button).clicked() {
+                                    pick = Some(*mode);
+                                }
+                            });
+                        }
+                    });
+                });
+            if let Some(mode) = pick {
+                match self.pool.set_mode_if_empty(mode) {
+                    Ok(()) => self.msg(format!("pool mode: {mode}")),
+                    Err(e) => self.set_error(e),
+                }
+                self.ask_pool_mode = false;
+                self.refresh_stats_async();
+            }
+        }
+
+        // --- Delete confirm ---
+        if let Some(vmid) = self.confirm_delete.clone() {
+            egui::Window::new("Delete VM").collapsible(false).resizable(false).show(ctx, |ui| {
+                ui.label(format!("Delete VM {vmid} and its maps + snapshots? Objects are reclaimed by GC."));
+                ui.horizontal(|ui| {
+                    if ui.button("Delete").clicked() {
+                        match self.pool.delete_vm(&vmid) {
+                            Ok(()) => {
+                                self.msg(format!("VM {vmid} deleted (run GC to reclaim space)"));
+                                if self.selected.as_deref() == Some(vmid.as_str()) {
+                                    self.selected = None;
+                                    self.draft = None;
+                                }
+                                self.refresh_vms();
+                                self.refresh_stats_async();
+                            }
+                            Err(e) => self.set_error(e),
+                        }
+                        self.confirm_delete = None;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_delete = None;
+                    }
+                });
+            });
+        }
+
+        // --- Rollback confirm ---
+        if let Some((vmid, snap)) = self.confirm_rollback.clone().and_then(|s| self.selected.clone().map(|v| (v, s))) {
+            egui::Window::new("Rollback snapshot").collapsible(false).resizable(false).show(ctx, |ui| {
+                ui.label(format!("Roll back disk maps to snapshot '{snap}'? Current content since then is lost (delta dropped)."));
+                ui.horizontal(|ui| {
+                    if ui.button("Rollback").clicked() {
+                        match self.pool.snapshot_rollback(&vmid, &snap) {
+                            Ok(()) => {
+                                self.msg(format!("rolled back to '{snap}'"));
+                                self.select_vm(&vmid);
+                                self.refresh_stats_async();
+                            }
+                            Err(e) => self.set_error(e),
+                        }
+                        self.confirm_rollback = None;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_rollback = None;
+                    }
+                });
+            });
+        }
+
+        // --- Clone snapshot dialog ---
+        if let Some(snap) = self.clone_of.clone() {
+            egui::Window::new("Clone snapshot").collapsible(false).resizable(false).show(ctx, |ui| {
+                ui.label(format!("Clone snapshot '{snap}' into a new VM"));
+                ui.horizontal(|ui| {
+                    ui.label("New VM name");
+                    ui.text_edit_singleline(&mut self.clone_name);
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Clone").clicked() {
+                        if let Some(vmid) = self.selected.clone() {
+                            let existing: Vec<String> = self.vms.iter().map(|v| v.id.clone()).collect();
+                            let new_id = vm::random_vm_id(&existing);
+                            let name = self.clone_name.trim().to_string();
+                            match self.pool.snapshot_clone(&vmid, &snap, &new_id, if name.is_empty() { "clone" } else { &name }) {
+                                Ok(m) => {
+                                    self.msg(format!("cloned '{snap}' into VM {} ({})", m.name, m.id));
+                                    self.refresh_vms();
+                                    self.select_vm(&m.id);
+                                    self.refresh_stats_async();
+                                }
+                                Err(e) => self.set_error(e),
+                            }
+                        }
+                        self.clone_of = None;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.clone_of = None;
+                    }
+                });
+            });
+        }
+
+        // --- Import / export dialog ---
+        if let Some(dlg) = self.io_dialog.as_mut() {
+            let title = match dlg.mode {
+                IoMode::Import => format!("Import image into '{}'", dlg.disk_name),
+                IoMode::Export => format!("Export '{}'", dlg.disk_name),
+            };
+            let mut go = false;
+            let mut cancel = false;
+            egui::Window::new(title).collapsible(false).resizable(false).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Path");
+                    ui.text_edit_singleline(&mut dlg.path);
+                });
+                if dlg.mode == IoMode::Export {
+                    ui.checkbox(&mut dlg.qcow2, "qcow2 output (unchecked = raw)");
+                } else {
+                    ui.small("raw or qcow2 (auto-detected); replaces disk content for every VM attaching it");
+                }
+                ui.horizontal(|ui| {
+                    if ui.button(if dlg.mode == IoMode::Import { "Import" } else { "Export" }).clicked() {
+                        go = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+            if go {
+                let d = self.io_dialog.take().unwrap();
+                if d.path.trim().is_empty() {
+                    self.set_error("path required");
+                } else {
+                    let pool = self.pool.clone();
+                    let tx = self.tx.clone();
+                    let qimg = resolve_qemu_img(&self.paths.data);
+                    let raw_path = run::resolve_vm_path(&self.paths, d.path.trim());
+                    match d.mode {
+                        IoMode::Import => {
+                            let id = d.disk_id.clone();
+                            let name = d.disk_name.clone();
+                            self.msg(format!("importing {} ...", raw_path.display()));
+                            thread::spawn(move || {
+                                let res = pool
+                                    .import_disk_id(&id, &raw_path, &qimg)
+                                    .map(|r| (format!("imported {} ({} chunks)", fmt_bytes(r.size), r.chunks), r.disk_size_changed));
+                                let _ = tx.send(Ev::ImportDone { disk: name, res });
+                            });
+                        }
+                        IoMode::Export => {
+                            self.msg("export running...");
+                            thread::spawn(move || {
+                                let res = pool
+                                    .export_disk_id(&d.disk_id, &raw_path, d.qcow2, &qimg)
+                                    .map(|size| {
+                                        let p = raw_path.display().to_string();
+                                        format!("exported {p} ({})", fmt_bytes(size))
+                                    });
+                                let _ = tx.send(Ev::ExportDone { res });
+                            });
+                        }
+                    }
+                }
+            } else if cancel {
+                self.io_dialog = None;
+            }
+        }
+
+        // --- Pool disk dialogs: clone / rename / delete ---
+        if let Some((src_id, mut name)) = self.disk_clone.clone() {
+            let mut open = true;
+            let mut go = false;
+            let mut cancel = false;
+            egui::Window::new("Clone pool disk").collapsible(false).resizable(false).show(ctx, |ui| {
+                ui.label(format!("Create a new pool disk as an instant copy-on-write clone of '{src_id}'"));
+                ui.horizontal(|ui| {
+                    ui.label("New name");
+                    ui.text_edit_singleline(&mut name);
+                });
+                ui.small("The map is copied; chunks/segments are shared until one side changes. Independent afterwards.");
+                ui.horizontal(|ui| {
+                    if ui.button("Clone").clicked() {
+                        go = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+            if go {
+                match self.pool.clone_disk(&src_id, &name) {
+                    Ok(d) => {
+                        self.msg(format!("cloned to '{}' ({} GiB, id {})", d.name, d.size_mb / 1024, d.id));
+                        self.refresh_vms();
+                        self.refresh_stats_async();
+                    }
+                    Err(e) => self.set_error(e),
+                }
+                self.disk_clone = None;
+            } else if cancel || !open {
+                self.disk_clone = None;
+            } else {
+                self.disk_clone = Some((src_id, name));
+            }
+            let _ = &mut open;
+        }
+        if let Some((id, mut name)) = self.disk_rename.clone() {
+            let mut go = false;
+            let mut cancel = false;
+            egui::Window::new("Rename pool disk").collapsible(false).resizable(false).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Name");
+                    ui.text_edit_singleline(&mut name);
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Rename").clicked() {
+                        go = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+            if go {
+                match self.pool.rename_disk(&id, &name) {
+                    Ok(()) => {
+                        self.msg(format!("renamed to '{name}'"));
+                        self.refresh_vms();
+                    }
+                    Err(e) => self.set_error(e),
+                }
+                self.disk_rename = None;
+            } else if cancel {
+                self.disk_rename = None;
+            } else {
+                self.disk_rename = Some((id, name));
+            }
+        }
+        if let Some(id) = self.disk_delete.clone() {
+            let nm = self.disks.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_else(|| id.clone());
+            egui::Window::new("Delete pool disk").collapsible(false).resizable(false).show(ctx, |ui| {
+                ui.label(format!("Delete pool disk '{nm}' ({id})? Its chunks become unreferenced and are reclaimed by GC."));
+                ui.horizontal(|ui| {
+                    if ui.button("Delete").clicked() {
+                        match self.pool.delete_disk(&id) {
+                            Ok(()) => {
+                                self.msg(format!("pool disk '{nm}' deleted (run GC to reclaim space)"));
+                                self.refresh_vms();
+                                self.refresh_stats_async();
+                            }
+                            Err(e) => self.set_error(e),
+                        }
+                        self.disk_delete = None;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.disk_delete = None;
+                    }
+                });
+            });
+        }
+
+        // --- USB device picker ---
+        if self.usb_picker {
+            let mut open = true;
+            egui::Window::new("Add USB device")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(620.0)
+                .show(ctx, |ui| {
+                    let devs = crate::usb::list_devices();
+                    if devs.is_empty() {
+                        ui.label("No USB devices found under /sys/bus/usb/devices");
+                    } else {
+                        ui.small("host USB devices (hubs skipped) — click Add to pass one through to this VM");
+                        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                            for dev in &devs {
+                                ui.horizontal(|ui| {
+                                    ui.label(format!(
+                                        "{} — {} ({:04x}:{:04x})",
+                                        dev.short_name(),
+                                        dev.vendor,
+                                        dev.vendor_id,
+                                        dev.product_id
+                                    ));
+                                    ui.small(format!("bus {} dev {}", dev.bus, dev.dev));
+                                    if dev.accessible {
+                                        ui.colored_label(egui::Color32::from_rgb(110, 200, 120), "ready");
+                                    } else {
+                                        ui.colored_label(egui::Color32::from_rgb(240, 200, 120), "no access");
+                                    }
+                                    let note = dev.driver_note();
+                                    if !note.is_empty() {
+                                        ui.small(note);
+                                    }
+                                    let spec = dev.spec();
+                                    let already = self
+                                        .draft
+                                        .as_ref()
+                                        .map(|d| d.usb_hosts.iter().any(|s| s.eq_ignore_ascii_case(&spec)))
+                                        .unwrap_or(false);
+                                    if already {
+                                        ui.label("added");
+                                    } else if ui.add_enabled(self.draft.is_some(), egui::Button::new("Add")).clicked() {
+                                        if let Some(d) = self.draft.as_mut() {
+                                            d.usb_hosts.push(spec);
+                                            self.draft_dirty = true;
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    }
+                    ui.separator();
+                    ui.small("No access? Add the device, then press 'Install udev rule' in the VM editor (one-time, pkexec prompt).");
+                });
+            if !open {
+                self.usb_picker = false;
+            }
+        }
+
+        // --- First-run pool mode chooser ---
+        if self.ask_pool_mode {
             let mut close = false;
             egui::Window::new("Choose pool storage mode")
                 .collapsible(false)
