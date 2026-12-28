@@ -1261,7 +1261,7 @@ impl App {
                                     });
                             });
                             if d.window_scale != "fit" {
-                                ui.small("needs the patched QEMU (rebuilt automatically by Build/Update QEMU)");
+                                ui.small("works on both SDL 2D and SDL+OpenGL (virgl) displays; needs the patched QEMU (rebuilt by Build/Update QEMU)");
                             }
                         });
                         ui.end_row();

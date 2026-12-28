@@ -13,6 +13,7 @@ USAGE:
   mymkvm [--data-dir DIR]                 launch the GUI (data dir defaults to <binary dir>/data)
   mymkvm build-qemu [--ref latest|main] [--arches aarch64,x86_64]
                     [--compiler auto|gcc|clang] [--no-lto] [--no-native] [--keep-source]
+                    [--rebuild]   rebuild the pinned recipe as-is (re-applies source patches)
   mymkvm fetch-firmware                   fetch pinned prebuilt edk2 blobs
   mymkvm gc                               offline GC (all VMs must be stopped)
   mymkvm list                             list VMs
@@ -76,6 +77,7 @@ fn cmd_build_qemu(paths: &Paths, rest: &[String]) -> i32 {
     let mut arches: Vec<String> = Vec::new();
     let mut opts = mymkvm::qemu::build::load_options(paths);
     let mut opts_changed = false;
+    let mut rebuild = false;
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -112,6 +114,9 @@ fn cmd_build_qemu(paths: &Paths, rest: &[String]) -> i32 {
                 opts.delete_source = false;
                 opts_changed = true;
             }
+            "--rebuild" => {
+                rebuild = true;
+            }
             other => {
                 eprintln!("unknown option {other}");
                 return 2;
@@ -130,11 +135,24 @@ fn cmd_build_qemu(paths: &Paths, rest: &[String]) -> i32 {
     let log = |s: String| {
         println!("{s}");
     };
-    let r = match recipe::ensure_recipe(paths, choice, &arches, true, &log) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("mymkvm: recipe resolve failed: {e}");
-            return 1;
+    let r = if rebuild {
+        match recipe::read_recipe(paths) {
+            Some(r) => {
+                log(format!("rebuilding pinned recipe {} ({})", r.git_ref, r.ref_kind));
+                r
+            }
+            None => {
+                eprintln!("--rebuild: no pinned recipe at {}", paths.recipe().display());
+                return 1;
+            }
+        }
+    } else {
+        match recipe::ensure_recipe(paths, choice, &arches, true, &log) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("mymkvm: recipe resolve failed: {e}");
+                return 1;
+            }
         }
     };
     match mymkvm::qemu::build::build_all(paths, &r, &log) {

@@ -208,15 +208,18 @@ pub fn unpack(paths: &Paths, tarball: &Path, log: &dyn Fn(String)) -> Result<(),
 /// pixel-perfect 1:1 or integer-scaled (`MYMKVM_SDL_SCALE=pixel|integer`; unset = QEMU's fit).
 /// Fail-safe: unrecognised source layout -> Ok(false), build continues unpatched (modes = fit).
 pub fn apply_sdl_scale_patch(src: &Path) -> Result<bool, String> {
+    let mut ok = false;
+
+    // --- SDL 2D renderer path (plain `-display sdl`) ---
     let f = src.join("ui/sdl2-2d.c");
-    let Ok(mut s) = fs::read_to_string(&f) else { return Ok(false) };
-    if s.contains("MYMKVM_PATCH") {
-        return Ok(true);
-    }
-    let old_set = "    SDL_RenderSetLogicalSize(scon->real_renderer,\n                             surface_width(new_surface),\n                             surface_height(new_surface));";
-    let new_set = "    /* MYMKVM_PATCH: logical-size scaling disabled; sdl2_2d_update() computes the destination rect */";
-    let old_blit = "    SDL_RenderClear(scon->real_renderer);\n    SDL_RenderCopy(scon->real_renderer, scon->texture, NULL, NULL);";
-    let new_blit = r#"    {
+    if let Ok(mut s) = fs::read_to_string(&f) {
+        if s.contains("MYMKVM_PATCH") {
+            ok = true;
+        } else {
+            let old_set = "    SDL_RenderSetLogicalSize(scon->real_renderer,\n                             surface_width(new_surface),\n                             surface_height(new_surface));";
+            let new_set = "    /* MYMKVM_PATCH: logical-size scaling disabled; sdl2_2d_update() computes the destination rect */";
+            let old_blit = "    SDL_RenderClear(scon->real_renderer);\n    SDL_RenderCopy(scon->real_renderer, scon->texture, NULL, NULL);";
+            let new_blit = r#"    {
         /* MYMKVM_PATCH: scale modes via env MYMKVM_SDL_SCALE (pixel | integer | unset=fit) */
         const char *mscale = g_getenv("MYMKVM_SDL_SCALE");
         int sw = surface_width(surf);
@@ -252,13 +255,98 @@ pub fn apply_sdl_scale_patch(src: &Path) -> Result<bool, String> {
         SDL_RenderClear(scon->real_renderer);
         SDL_RenderCopy(scon->real_renderer, scon->texture, NULL, &dst);
     }"#;
-    if !s.contains(old_set) || !s.contains(old_blit) {
-        return Ok(false);
+            if s.contains(old_set) && s.contains(old_blit) {
+                s = s.replace(old_set, new_set);
+                s = s.replace(old_blit, new_blit);
+                fs::write(&f, s).map_err(|e| format!("write {}: {e}", f.display()))?;
+                ok = true;
+            }
+        }
     }
-    s = s.replace(old_set, new_set);
-    s = s.replace(old_blit, new_blit);
-    fs::write(&f, s).map_err(|e| format!("write {}: {e}", f.display()))?;
-    Ok(true)
+
+    // --- OpenGL console path (`-display sdl,gl=on`, virgl): viewport scaling ---
+    let fgl = src.join("ui/console-gl.c");
+    if let Ok(mut s) = fs::read_to_string(&fgl) {
+        if s.contains("MYMKVM_PATCH") {
+            ok = true;
+        } else {
+            let old = "    gw = surface_width(surface);\n    gh = surface_height(surface);\n\n    sw = (float)ww/gw;";
+            let new = r#"    gw = surface_width(surface);
+    gh = surface_height(surface);
+
+    /* MYMKVM_PATCH: scale modes via env MYMKVM_SDL_SCALE (pixel | integer | unset=fit) */
+    {
+        const char *mscale = g_getenv("MYMKVM_SDL_SCALE");
+        if (mscale && (strcmp(mscale, "pixel") == 0 || strcmp(mscale, "integer") == 0)) {
+            int dw, dh;
+            if (strcmp(mscale, "pixel") == 0) {
+                dw = gw;
+                dh = gh;
+            } else {
+                int kx = gw > 0 ? ww / gw : 1;
+                int ky = gh > 0 ? wh / gh : 1;
+                int k = kx < ky ? kx : ky;
+                if (k < 1) {
+                    k = 1;
+                }
+                dw = gw * k;
+                dh = gh * k;
+            }
+            glViewport((ww - dw) / 2, (wh - dh) / 2, dw, dh);
+            return;
+        }
+    }
+
+    sw = (float)ww/gw;"#;
+            if s.contains(old) {
+                s = s.replacen(old, new, 1);
+                fs::write(&fgl, s).map_err(|e| format!("write {}: {e}", fgl.display()))?;
+                ok = true;
+            }
+        }
+    }
+
+    // --- OpenGL scanout (dmabuf / blob) path: egl_fb_blit destination rect ---
+    let fsg = src.join("ui/sdl2-gl.c");
+    if let Ok(mut s) = fs::read_to_string(&fsg) {
+        if s.contains("MYMKVM_PATCH") {
+            ok = true;
+        } else {
+            let old = "    SDL_GetWindowSize(scon->real_window, &ww, &wh);\n    egl_fb_setup_default(&scon->win_fb, ww, wh, 0, 0);\n    egl_fb_blit(&scon->win_fb, &scon->guest_fb, !scon->y0_top);";
+            let new = r#"    SDL_GetWindowSize(scon->real_window, &ww, &wh);
+    egl_fb_setup_default(&scon->win_fb, ww, wh, 0, 0);
+    /* MYMKVM_PATCH: scale modes via env MYMKVM_SDL_SCALE (pixel | integer | unset=fit) */
+    {
+        const char *mscale = g_getenv("MYMKVM_SDL_SCALE");
+        if (mscale && (strcmp(mscale, "pixel") == 0 || strcmp(mscale, "integer") == 0)) {
+            int gw = scon->guest_fb.width;
+            int gh = scon->guest_fb.height;
+            int dw = gw, dh = gh;
+            if (strcmp(mscale, "integer") == 0) {
+                int kx = gw > 0 ? ww / gw : 1;
+                int ky = gh > 0 ? wh / gh : 1;
+                int k = kx < ky ? kx : ky;
+                if (k < 1) {
+                    k = 1;
+                }
+                dw = gw * k;
+                dh = gh * k;
+            }
+            scon->win_fb.x = (ww - dw) / 2;
+            scon->win_fb.y = (wh - dh) / 2;
+            scon->win_fb.width = dw;
+            scon->win_fb.height = dh;
+        }
+    }
+    egl_fb_blit(&scon->win_fb, &scon->guest_fb, !scon->y0_top);"#;
+            if s.contains(old) {
+                s = s.replacen(old, new, 1);
+                fs::write(&fsg, s).map_err(|e| format!("write {}: {e}", fsg.display()))?;
+                ok = true;
+            }
+        }
+    }
+    Ok(ok)
 }
 
 /// Full build: fetch, verify, unpack, configure, ninja, install. Returns the settled recipe
@@ -358,18 +446,41 @@ mod tests {
         let src = d.join("ui/sdl2-2d.c");
         let orig = "void f(void) {\n    SDL_RenderSetLogicalSize(scon->real_renderer,\n                             surface_width(new_surface),\n                             surface_height(new_surface));\n}\nvoid g(void) {\n    SDL_RenderClear(scon->real_renderer);\n    SDL_RenderCopy(scon->real_renderer, scon->texture, NULL, NULL);\n    SDL_RenderPresent(scon->real_renderer);\n}\n";
         fs::write(&src, orig).unwrap();
+        // synthetic OpenGL path files (console-gl.c viewport + sdl2-gl.c scanout blit)
+        let glc = d.join("ui/console-gl.c");
+        fs::write(
+            &glc,
+            "void v(void) {\n    gw = surface_width(surface);\n    gh = surface_height(surface);\n\n    sw = (float)ww/gw;\n}\n",
+        )
+        .unwrap();
+        let sgl = d.join("ui/sdl2-gl.c");
+        fs::write(
+            &sgl,
+            "void s(void) {\n    SDL_GetWindowSize(scon->real_window, &ww, &wh);\n    egl_fb_setup_default(&scon->win_fb, ww, wh, 0, 0);\n    egl_fb_blit(&scon->win_fb, &scon->guest_fb, !scon->y0_top);\n}\n",
+        )
+        .unwrap();
         assert_eq!(apply_sdl_scale_patch(&d).unwrap(), true);
         let patched = fs::read_to_string(&src).unwrap();
         assert!(patched.contains("MYMKVM_PATCH"));
         assert!(patched.contains("MYMKVM_SDL_SCALE"));
         assert!(!patched.contains("SDL_RenderSetLogicalSize"));
+        let glp = fs::read_to_string(&glc).unwrap();
+        assert!(glp.contains("MYMKVM_PATCH") && glp.contains("glViewport((ww - dw) / 2, (wh - dh) / 2, dw, dh)"), "{glp}");
+        let sgp = fs::read_to_string(&sgl).unwrap();
+        assert!(sgp.contains("MYMKVM_PATCH") && sgp.contains("scon->win_fb.width = dw"), "{sgp}");
+        assert_eq!(fs::read_to_string(&glc).unwrap(), glp);
+        assert_eq!(fs::read_to_string(&sgl).unwrap(), sgp);
         // idempotent
         assert_eq!(apply_sdl_scale_patch(&d).unwrap(), true);
         assert_eq!(fs::read_to_string(&src).unwrap(), patched);
-        // unknown layout -> false, file untouched
+        // unknown layout (all files unrecognized) -> false, files untouched
         fs::write(&src, "int x;\n").unwrap();
+        fs::write(&glc, "int x;\n").unwrap();
+        fs::write(&sgl, "int x;\n").unwrap();
         assert_eq!(apply_sdl_scale_patch(&d).unwrap(), false);
         assert_eq!(fs::read_to_string(&src).unwrap(), "int x;\n");
+        assert_eq!(fs::read_to_string(&glc).unwrap(), "int x;\n");
+        assert_eq!(fs::read_to_string(&sgl).unwrap(), "int x;\n");
         let _ = fs::remove_dir_all(&d);
     }
 
