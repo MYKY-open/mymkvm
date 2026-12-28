@@ -80,10 +80,15 @@ pub struct Entry {
     pub zero: bool,
     /// Index into `Overlay::files`.
     pub seg: usize,
-    /// File offset of the payload bytes (unused for zero entries).
+    /// File offset of the *record's* payload start (unused for zero entries).
+    /// For split pieces of a record this stays at the record payload start; `skip` covers the offset.
     pub data_off: u64,
     /// Stored payload length when the record is zstd-compressed (0 = raw payload of `len` bytes).
     pub comp: u32,
+    /// Byte offset of this piece inside the record's logical payload (0 for whole records).
+    pub skip: u32,
+    /// Logical length of the whole record (decompression target size; `len` when unsplit).
+    pub raw_len: u32,
 }
 
 #[derive(Default)]
@@ -111,19 +116,18 @@ impl Overlay {
             // zero entries carry no payload info
         }
         let end = start + len;
+        let raw_len = len.min(u32::MAX as u64) as u32;
         // fast path 1: exact same-range overwrite with the same length (rewrite in place)
         if let Some(e) = self.entries.get_mut(&start) {
             if e.len == len {
-                *e = Entry { len, zero, seg, data_off, comp };
+                *e = Entry { len, zero, seg, data_off, comp, skip: 0, raw_len };
                 return;
             }
         }
-        // fast path 2: append right after the last entry (merging only raw contiguous
-        // payloads or zero records; record-based entries are never merged)
+        // fast path 2: append right after the last zero entry (zero ranges merge cheaply;
+        // payload entries are separate records and never merge)
         if let Some((&k, e)) = self.entries.iter_mut().next_back() {
-            if k + e.len == start
-                && ((e.zero && zero) || (!e.zero && !zero && e.comp == 0 && comp == 0 && e.seg == seg && e.data_off + e.len == data_off))
-            {
+            if k + e.len == start && e.zero && zero {
                 e.len += len;
                 return;
             }
@@ -138,25 +142,27 @@ impl Overlay {
             self.entries.remove(&k);
             let e_end = k + e.len;
             if k < start {
-                // left piece keeps same origin
+                // left piece: same record origin, shorter length
                 self.entries.insert(k, Entry { len: start - k, ..e });
             }
             if e_end > end {
-                // right piece starts later inside the old entry
-                let skip = end - k;
+                // right piece: same record, skips `end - k` logical bytes into it
+                let skip_add = (end - k) as u32;
                 self.entries.insert(
                     end,
                     Entry {
                         len: e_end - end,
                         zero: e.zero,
                         seg: e.seg,
-                        data_off: if e.zero { 0 } else { e.data_off + skip },
-                        comp: if e.zero || e.comp == 0 { e.comp } else { 0 },
+                        data_off: if e.zero { 0 } else { e.data_off },
+                        comp: e.comp,
+                        skip: if e.zero { 0 } else { e.skip + skip_add },
+                        raw_len: if e.raw_len != 0 { e.raw_len } else { e.len as u32 },
                     },
                 );
             }
         }
-        self.entries.insert(start, Entry { len, zero, seg, data_off, comp });
+        self.entries.insert(start, Entry { len, zero, seg, data_off, comp, skip: 0, raw_len });
     }
 
     /// Merged contiguous dirty ranges, sorted.
@@ -193,18 +199,21 @@ impl Overlay {
             return Ok(());
         }
         let f = &self.files[e.seg];
+        let skip = e.skip as u64;
         if e.comp == 0 {
-            return pread_exact(f, e.data_off + off, buf);
+            return pread_exact(f, e.data_off + skip + off, buf);
         }
-        // compressed record: decompress the whole record (bounded by the write size)
+        // compressed record: decompress the whole record (bounded by the write size),
+        // then slice out [skip + off, +buf.len()) of the logical payload
+        let raw_len = if e.raw_len != 0 { e.raw_len as usize } else { e.len as usize };
         let mut comp = vec![0u8; e.comp as usize];
         pread_exact(f, e.data_off, &mut comp)?;
-        let raw = zstd::bulk::decompress(&comp, e.len as usize)
+        let raw = zstd::bulk::decompress(&comp, raw_len)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-        if raw.len() as u64 != e.len {
+        if raw.len() != raw_len {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "decompressed length mismatch"));
         }
-        let s = off as usize;
+        let s = skip as usize + off as usize;
         let en = s + buf.len();
         if en > raw.len() {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "record slice out of range"));
@@ -497,13 +506,52 @@ mod tests {
         let (s, e) = o.entry_at(25).unwrap();
         assert_eq!((s, e.data_off, e.len), (20, 2000, 20));
         let (s, e) = o.entry_at(50).unwrap();
-        assert_eq!((s, e.data_off, e.len), (40, 1040, 60));
+        // split pieces keep the record payload offset; the logical offset lives in `skip`
+        assert_eq!((s, e.data_off, e.skip, e.len), (40, 1000, 40, 60));
         // zero out a middle chunk
         o.put(30, 10, true, 0, 0);
         let (s, e) = o.entry_at(35).unwrap();
         assert_eq!((s, e.zero, e.len), (30, true, 10));
         let (s, e) = o.entry_at(40).unwrap();
-        assert_eq!((s, e.zero, e.data_off), (40, false, 1040));
+        assert_eq!((s, e.zero, e.data_off, e.skip), (40, false, 1000, 40));
+    }
+
+    #[test]
+    fn compressed_record_splits_read_back_correctly() {
+        // compressed (zstd) record partially overwritten -> pieces keep comp/skip and read correctly
+        let d = std::env::temp_dir().join(format!("mymkvm-delta-split-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let mut w = DeltaWriter::create_with(&d, 0, true).unwrap();
+        let big = vec![0x41u8; 256 * 1024];
+        let (p_off, comp) = w.append_write(0, &big).unwrap();
+        assert!(comp > 0, "expected zstd record, comp={comp}");
+        let patch = vec![0x42u8; 16 * 1024];
+        let (p2, comp2) = w.append_write(64 * 1024, &patch).unwrap();
+        w.sync().unwrap();
+        let path = w.path.clone();
+        drop(w);
+        let (ov, applied, torn) = replay_files(&[path]).unwrap();
+        assert_eq!((applied, torn), (2, 0));
+        // emulate the live overlay state (records appended in order)
+        let mut live = Overlay::new();
+        live.files.push(File::open(list_segments(&d, 0)[0].1.clone()).unwrap());
+        live.put_rec(0, big.len() as u64, false, 0, p_off, comp);
+        live.put_rec(64 * 1024, patch.len() as u64, false, 0, p2, comp2);
+        // map with zero base: read through read_logical for left piece / middle / right piece
+        let map = super::super::map::DiskMap::new(big.len() as u64);
+        let objs = super::super::object::ObjectStore::new(d.join("objects"));
+        let segs = super::super::seg::SegStore::new(d.join("segments"));
+        let bk = super::super::map::Backing { objects: &objs, segs: &segs };
+        let mut got = vec![0u8; big.len()];
+        read_logical(&map, &bk, Some(&live), 0, &mut got, None).unwrap();
+        assert!(got[..64 * 1024].iter().all(|&b| b == 0x41), "left of the overwrite");
+        assert!(got[64 * 1024..80 * 1024].iter().all(|&b| b == 0x42), "overwrite");
+        assert!(got[80 * 1024..].iter().all(|&b| b == 0x41), "right of the overwrite");
+        // replay overlay agrees with the live one
+        let mut got2 = vec![0u8; big.len()];
+        read_logical(&map, &bk, Some(&ov), 0, &mut got2, None).unwrap();
+        assert_eq!(got, got2);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

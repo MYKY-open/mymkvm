@@ -911,6 +911,45 @@ fn stats_breakdown_and_dedup_accounting() {
     assert_eq!(du.logical, 4 << 20);
 }
 
+#[test]
+fn flat_qemu_io_speaks_our_nbd() {
+    if Command::new("qemu-io").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+        eprintln!("qemu-io not available, skipping");
+        return;
+    }
+    let (_p, pool) = setup_flat("qioflat");
+    mkvm(&pool, "ffff0010", 8);
+    let live = pool.start_live("ffff0010").unwrap();
+    let sock = live.socket.clone();
+    let url = format!("nbd+unix:///disk0?socket={}", sock.display());
+    let out = Command::new("qemu-io")
+        .args([
+            "-f", "raw", &url,
+            "-c", "write -P 0xab 0 1M",
+            "-c", "read -P 0xab 0 1M",
+            "-c", "write -P 0xcd 512k 4k",
+            "-c", "read -P 0xcd 512k 4k",
+            "-c", "flush",
+            "-c", "discard 0 64k",
+            "-c", "read -P 0 0 64k",
+            "-c", "read -P 0xab 64k 448k",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "qemu-io failed.\nstdout: {stdout}\nstderr: {stderr}");
+    assert!(!stdout.contains("Pattern verification failed"), "pattern mismatch: {stdout}");
+    live.stop();
+    pool.fold_vm("ffff0010").unwrap();
+    let got = read_disk(&pool, "ffff0010", 0, 0, 1024 * 1024);
+    assert!(got[..65536].iter().all(|&b| b == 0), "discard range must be zero");
+    assert!(got[65536..512 * 1024].iter().all(|&b| b == 0xab));
+    assert!(got[512 * 1024..512 * 1024 + 4096].iter().all(|&b| b == 0xcd));
+    assert!(got[512 * 1024 + 4096..1024 * 1024].iter().all(|&b| b == 0xab));
+    let _ = _p;
+}
+
 // ---------- flat pool mode (append-only segments, no dedup, ~1x writes) ----------
 
 fn setup_flat(name: &str) -> (Paths, Pool) {

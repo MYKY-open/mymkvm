@@ -197,7 +197,7 @@ impl Pool {
                 .data_off
                 .checked_sub(delta::HDR_LEN_V2 as u64)
                 .ok_or("delta record offset underflow")?;
-            new_extents.push(Extent::seg(start, e.len, seg_id, rec_off, 0));
+            new_extents.push(Extent::seg(start, e.len, seg_id, rec_off, e.skip as u64));
         }
         for e in new_extents {
             new_map.insert_sorted(e);
