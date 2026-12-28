@@ -48,13 +48,20 @@ pub fn vars_fd(paths: &Paths, arch: &str) -> PathBuf {
     paths.firmware().join(arch).join("vars.fd")
 }
 
+/// Arch needs the prebuilt edk2 pflash pair for its default ("auto") firmware.
+pub fn needs_edk2_blobs(arch: &str) -> bool {
+    matches!(arch, "aarch64" | "riscv64" | "loongarch64")
+}
+
 /// True when the arch's firmware requirement can be satisfied right now.
-/// x86_64 / i386 fall back to SeaBIOS from the QEMU build.
+/// x86_64 / i386 fall back to SeaBIOS from the QEMU build; ppc64 / s390x use QEMU's built-in
+/// machine firmware (SLOF / s390-ccw); arm has no prebuilt blob (custom blob needed per VM);
+/// aarch64 / riscv64 / loongarch64 need the fetched edk2 pair.
 pub fn arch_firmware_available(paths: &Paths, arch: &str) -> bool {
-    match arch {
-        "x86_64" | "i386" => true,
-        _ => code_fd(paths, arch).is_file() && vars_fd(paths, arch).is_file(),
+    if !needs_edk2_blobs(arch) {
+        return true;
     }
+    code_fd(paths, arch).is_file() && vars_fd(paths, arch).is_file()
 }
 
 pub fn state_path(paths: &Paths) -> PathBuf {

@@ -1828,6 +1828,8 @@ fn firmware_hint(paths: &Paths, d: &VmMeta) -> String {
     match d.firmware.trim() {
         "" | "auto" => match d.arch.as_str() {
             "x86_64" | "i386" => "SeaBIOS (built-in)".into(),
+            "ppc64" | "s390x" => "QEMU built-in machine firmware".into(),
+            "arm" => "no default firmware for arm — set a custom blob path".into(),
             a => {
                 if blobs() {
                     format!("edk2 {a} pflash")
@@ -1837,7 +1839,9 @@ fn firmware_hint(paths: &Paths, d: &VmMeta) -> String {
             }
         },
         "ovmf" | "uefi" => {
-            if blobs() {
+            if !firmware::edk2_arches().iter().any(|e| *e == fw_arch) {
+                format!("no prebuilt edk2 blob for {fw_arch} — use a custom blob path")
+            } else if blobs() {
                 "UEFI: edk2 pflash + per-VM vars".into()
             } else {
                 format!("UEFI: edk2 pflash — {fw_arch} blobs missing: press 'Fetch edk2 blobs'")

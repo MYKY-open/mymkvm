@@ -46,8 +46,9 @@ pub fn resolve_vm_path(paths: &Paths, p: &str) -> PathBuf {
 
 #[derive(Debug, Clone)]
 pub enum FirmwareMode {
-    /// x86 legacy BIOS (SeaBIOS shipped inside the QEMU build).
-    SeaBios,
+    /// No explicit firmware flags: QEMU's built-in default for the machine
+    /// (SeaBIOS on x86, SLOF on ppc64 pseries, s390-ccw on s390x).
+    Builtin,
     /// edk2 pflash pair (code + writable vars).
     Pflash { code: PathBuf, vars: PathBuf },
     /// Custom combined blob via `-bios`.
@@ -73,7 +74,7 @@ pub fn resolve_firmware(paths: &Paths, meta: &VmMeta, vm_dir: &Path) -> Result<F
     };
     match fw {
         "" | "auto" => match arch {
-            "x86_64" | "i386" => Ok(FirmwareMode::SeaBios),
+            "x86_64" | "i386" | "ppc64" | "s390x" => Ok(FirmwareMode::Builtin),
             "aarch64" | "riscv64" | "loongarch64" => pflash_mode(arch),
             other => Err(format!(
                 "no default firmware for {other}; set a custom firmware blob path in VM config"
@@ -81,7 +82,7 @@ pub fn resolve_firmware(paths: &Paths, meta: &VmMeta, vm_dir: &Path) -> Result<F
         },
         "seabios" | "bios" => {
             if matches!(arch, "x86_64" | "i386") {
-                Ok(FirmwareMode::SeaBios)
+                Ok(FirmwareMode::Builtin)
             } else {
                 Err(format!("SeaBIOS is x86-only (guest arch {arch})"))
             }
@@ -351,7 +352,7 @@ pub fn build_argv(paths: &Paths, meta: &VmMeta, ctx: &RunCtx) -> Result<Vec<Stri
     // firmware
     let vm_dir = paths.pool().join("vms").join(&meta.id);
     match resolve_firmware(paths, meta, &vm_dir)? {
-        FirmwareMode::SeaBios => {}
+        FirmwareMode::Builtin => {}
         FirmwareMode::Pflash { code, vars } => {
             a.push("-drive".into());
             a.push(format!("if=pflash,format=raw,unit=0,readonly=on,file={}", code.display()));

@@ -171,11 +171,17 @@ pub fn run_checks(paths: &Paths, arches: &[String]) -> Vec<Check> {
         },
     });
 
-    // firmware for the arches in use
+    // firmware for the arches in use (only aarch64/riscv64/loongarch64 need an edk2 blob;
+    // x86/i386 use SeaBIOS, ppc64/s390x QEMU's built-in firmware, arm has no prebuilt blob)
     let mut missing_fw: Vec<String> = Vec::new();
+    let mut blobless: Vec<String> = Vec::new();
     for a in arches {
-        if !firmware::arch_firmware_available(paths, a) {
-            missing_fw.push(a.clone());
+        if firmware::needs_edk2_blobs(a) {
+            if !firmware::arch_firmware_available(paths, a) {
+                missing_fw.push(a.clone());
+            }
+        } else if !firmware::edk2_arches().iter().any(|e| e == a) {
+            blobless.push(a.clone());
         }
     }
     if !arches.is_empty() {
@@ -183,12 +189,17 @@ pub fn run_checks(paths: &Paths, arches: &[String]) -> Vec<Check> {
             id: "firmware",
             label: "Guest firmware".into(),
             level: if missing_fw.is_empty() { Level::Ok } else { Level::Warn },
-            detail: if missing_fw.is_empty() {
+            detail: if !missing_fw.is_empty() {
+                format!(
+                    "prebuilt edk2 blobs missing for: {} (press 'Fetch edk2 blobs' in the QEMU Build tab)",
+                    missing_fw.join(", ")
+                )
+            } else if blobless.is_empty() {
                 "firmware blobs available for the selected guest arches".into()
             } else {
                 format!(
-                    "prebuilt edk2 blobs missing for: {} (fetch them in the QEMU Build tab)",
-                    missing_fw.join(", ")
+                    "firmware blobs available; {} need no edk2 blob (ppc64/s390x use QEMU built-in firmware, arm needs a custom blob per VM)",
+                    blobless.join(", ")
                 )
             },
         });
@@ -221,4 +232,40 @@ pub fn visible_warnings(checks: &[Check], prefs: &UiPrefs) -> Vec<Check> {
         .filter(|c| c.level != Level::Ok && !prefs.dismissed_preflight.iter().any(|d| d == c.id))
         .cloned()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn firmware_check_only_requires_edk2_for_its_arches() {
+        let d = std::env::temp_dir().join(format!("mymkvm-pf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let paths = Paths::from_data(&d);
+        paths.create_all().unwrap();
+        // all 8 arches with no blobs fetched: only aarch64/riscv64/loongarch64 should complain
+        let arches: Vec<String> = vec!["x86_64", "i386", "aarch64", "arm", "riscv64", "ppc64", "s390x", "loongarch64"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let checks = run_checks(&paths, &arches);
+        let fw = checks.iter().find(|c| c.id == "firmware").expect("firmware check");
+        assert_eq!(fw.level, Level::Warn, "{}", fw.detail);
+        assert!(fw.detail.contains("aarch64") && fw.detail.contains("riscv64") && fw.detail.contains("loongarch64"), "{}", fw.detail);
+        for a in ["arm", "ppc64", "s390x", "x86_64", "i386"] {
+            assert!(!fw.detail.contains(&format!("missing for: {a}")), "should not demand a blob for {a}: {}", fw.detail);
+        }
+        // fetch the blobs for aarch64/riscv64/loongarch64 -> check turns Ok
+        for a in ["aarch64", "riscv64", "loongarch64"] {
+            let dir = paths.firmware().join(a);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("code.fd"), b"CODE").unwrap();
+            std::fs::write(dir.join("vars.fd"), b"VARS").unwrap();
+        }
+        let checks = run_checks(&paths, &arches);
+        let fw = checks.iter().find(|c| c.id == "firmware").unwrap();
+        assert_eq!(fw.level, Level::Ok, "{}", fw.detail);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
