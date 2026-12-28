@@ -19,8 +19,9 @@ fn setup(name: &str) -> (Paths, Pool) {
 }
 
 fn mkvm(pool: &Pool, id: &str, size_mb: u64) -> VmMeta {
+    let d = pool.create_disk(&format!("{id}-disk0"), size_mb).unwrap();
     let mut m = VmMeta::new_default(id.into(), format!("vm-{id}"), "x86_64".into());
-    m.disks = vec![DiskCfg::pool(size_mb)];
+    m.disks = vec![DiskCfg::attach(d.id)];
     pool.create_vm(&m).unwrap();
     m
 }
@@ -52,7 +53,7 @@ fn read_disk(pool: &Pool, vmid: &str, disk: usize, off: u64, len: usize) -> Vec<
 #[test]
 fn live_writes_fold_and_gc() {
     let (_p, pool) = setup("live");
-    let _m = mkvm(&pool, "aaaa0001", 8);
+    let m = mkvm(&pool, "aaaa0001", 8);
     let live = pool.start_live("aaaa0001").unwrap();
     let sock = live.socket.clone();
     // a tiny raw NBD write via qemu-io if available, else direct LiveDisk API
@@ -82,10 +83,12 @@ fn live_writes_fold_and_gc() {
     // map size preserved
     assert_eq!(pool.load_map("aaaa0001", 0).unwrap().size, 8 * 1024 * 1024);
 
-    // delete VM -> objects dead -> GC sweeps
+    // deleting the VM keeps the pool disk; deleting the pool disk makes the objects dead -> GC sweeps
     let before = pool.stats().unwrap();
     assert!(before.dead_bytes == 0);
     pool.delete_vm("aaaa0001").unwrap();
+    assert_eq!(pool.stats().unwrap().dead_bytes, 0, "pool disk survives VM deletion");
+    pool.delete_disk(&m.disks[0].disk).unwrap();
     let after_del = pool.stats().unwrap();
     assert!(after_del.dead_bytes > 0);
     assert!(after_del.gc_recommended());
@@ -159,8 +162,10 @@ fn snapshots_create_rollback_clone_delete() {
 
     // overwrite the original again so only snapshot+clone pin the old data
     pool.import_raw_reader("bbbb0001", 0, &mut data2.as_slice()).unwrap();
-    // deleting the clone leaves the snapshot pinning the old objects
+    // deleting the clone VM + its cloned pool disk leaves the snapshot pinning the old objects
+    let clone_disk = pool.read_meta("bbbb0002").unwrap().disks[0].disk.clone();
     pool.delete_vm("bbbb0002").unwrap();
+    pool.delete_disk(&clone_disk).unwrap();
     let before = pool.stats().unwrap();
     assert!(before.dead_bytes == 0, "snapshot still pins old data");
     // delete snapshot -> old objects become dead -> GC sweeps them
@@ -250,8 +255,12 @@ fn import_export_raw_and_qcow2() {
 #[test]
 fn shared_disks_clone_attach_ro_and_locks() {
     let (_p, pool) = setup("share");
-    let a = mkvm(&pool, "aaaa1001", 8);
-    // put known content into A's disk0
+    // A: attach its own named pool disk 'root'
+    let a_disk = pool.create_disk("base-root", 8).unwrap();
+    let mut a = VmMeta::new_default("aaaa1001".into(), "vm-a".into(), "x86_64".into());
+    a.disks = vec![DiskCfg::attach(a_disk.id.clone())];
+    pool.create_vm(&a).unwrap();
+    // put known content into the pool disk
     {
         let live = pool.start_live(&a.id).unwrap();
         live.disks[0].write(4096, &pattern(8192, 5)).unwrap();
@@ -260,16 +269,13 @@ fn shared_disks_clone_attach_ro_and_locks() {
     }
     let a_before = read_disk(&pool, &a.id, 0, 4096, 8192);
 
-    // --- clone: B's disk0 = clone of A's disk0 (map copy, instant) ---
-    let mut b = mkvm(&pool, "aaaa1002", 8);
-    b.disks[0].source = format!("{}:0", a.id);
-    b.disks[0].mode = "clone".into();
-    pool.materialize_clones(&mut b).unwrap();
-    assert_eq!(b.disks[0].source, "");
-    assert_eq!(b.disks[0].cloned_from, format!("{}:0", a.id));
-    pool.save_meta(&b).unwrap();
+    // --- pool-level clone: instant map copy, independent afterwards ---
+    let b_disk = pool.clone_disk(&a_disk.id, "clone-of-root").unwrap();
+    assert_eq!(b_disk.cloned_from, "base-root");
+    let mut b = VmMeta::new_default("aaaa1002".into(), "vm-b".into(), "x86_64".into());
+    b.disks = vec![DiskCfg::attach(b_disk.id.clone())];
+    pool.create_vm(&b).unwrap();
     assert_eq!(read_disk(&pool, &b.id, 0, 4096, 8192), a_before, "clone starts with source content");
-    // clone diverges: writes to B must not touch A
     {
         let live = pool.start_live(&b.id).unwrap();
         live.disks[0].write(65536, &pattern(4096, 9)).unwrap();
@@ -280,70 +286,106 @@ fn shared_disks_clone_attach_ro_and_locks() {
     assert_eq!(read_disk(&pool, &b.id, 0, 65536, 4096), pattern(4096, 9));
     assert!(read_disk(&pool, &a.id, 0, 65536, 4096).iter().all(|&x| x == 0));
 
-    // --- attach rw (exclusive): C shares A's map directly ---
-    let mut c = mkvm(&pool, "aaaa1003", 8);
-    c.disks[0].source = format!("{}:0", a.id);
-    c.disks[0].mode = "rw".into();
-    pool.materialize_clones(&mut c).unwrap();
-    pool.save_meta(&c).unwrap();
-    assert_eq!(c.disks[0].size_mb, 8, "size synced from source map");
-    // attach ro (shared): D read-only view of A's disk0
-    let mut d = mkvm(&pool, "aaaa1004", 8);
-    d.disks[0].source = format!("{}:0", a.id);
-    d.disks[0].mode = "ro".into();
-    pool.materialize_clones(&mut d).unwrap();
-    pool.save_meta(&d).unwrap();
-    assert!(pool.disk_refs_to(&a.id).len() == 2, "A is referenced by C and D");
-    // snapshots refused while attached disks exist
-    assert!(pool.snapshot_create(&c.id, "s1").is_err());
-    // delete of the source VM refused while referenced
-    assert!(pool.delete_vm(&a.id).is_err());
+    // --- same pool disk attached to two VMs: C read-write (exclusive), D read-only (shared) ---
+    let mut c = VmMeta::new_default("aaaa1003".into(), "vm-c".into(), "x86_64".into());
+    c.disks = vec![DiskCfg::attach(a_disk.id.clone())];
+    pool.create_vm(&c).unwrap();
+    let mut d = VmMeta::new_default("aaaa1004".into(), "vm-d".into(), "x86_64".into());
+    d.disks = vec![DiskCfg::attach(a_disk.id.clone())];
+    d.disks[0].readonly = true;
+    pool.create_vm(&d).unwrap();
+    let users = pool.disk_attached_by(&a_disk.id);
+    assert_eq!(users.len(), 3, "A, C, D attach the disk: {users:?}");
+    // duplicate attach in one VM is refused
+    let mut dup = c.clone();
+    dup.disks.push(DiskCfg::attach(a_disk.id.clone()));
+    assert!(pool.validate_attachments(&dup).is_err());
+    // snapshots refused while the disk is shared with other VMs / read-only attached
+    assert!(pool.snapshot_create(&a.id, "s1").is_err());
+    // deleting an attached pool disk is refused
+    assert!(pool.delete_disk(&a_disk.id).is_err());
 
     let live_c = pool.start_live(&c.id).unwrap();
     live_c.disks[0].write(131072, &pattern(4096, 7)).unwrap();
-    // while C holds the exclusive disk lock: A (owner), C again and ro-attach D must all fail
-    assert!(pool.start_live(&a.id).is_err(), "owner blocked while attached rw");
-    assert!(pool.start_live(&c.id).is_err(), "same disk cannot be opened twice for write");
+    // while C holds the disk exclusively: A, another writer C and ro-attach D must all fail
+    assert!(pool.start_live(&a.id).is_err(), "second writer blocked");
+    assert!(pool.start_live(&c.id).is_err(), "same VM twice blocked");
     assert!(pool.start_live(&d.id).is_err(), "ro attach blocked while a writer holds the disk");
     live_c.stop();
     pool.fold_vm(&c.id).unwrap();
-    assert_eq!(read_disk(&pool, &a.id, 0, 131072, 4096), pattern(4096, 7), "writes through attached disk land on owner map");
+    assert_eq!(read_disk(&pool, &a.id, 0, 131072, 4096), pattern(4096, 7), "writes through C land on the shared pool disk");
 
-    // --- ro attach: multiple readers concurrently, writes rejected, owner blocked while reading ---
+    // --- read-only attach: several readers concurrently, writes rejected, writers blocked ---
     let live_d = pool.start_live(&d.id).unwrap();
-    let mut d2 = mkvm(&pool, "aaaa1005", 8);
-    d2.disks[0].source = format!("{}:0", a.id);
-    d2.disks[0].mode = "ro".into();
-    pool.materialize_clones(&mut d2).unwrap();
-    pool.save_meta(&d2).unwrap();
+    let mut d2 = VmMeta::new_default("aaaa1005".into(), "vm-d2".into(), "x86_64".into());
+    d2.disks = vec![DiskCfg::attach(a_disk.id.clone())];
+    d2.disks[0].readonly = true;
+    pool.create_vm(&d2).unwrap();
     let live_d2 = pool.start_live(&d2.id).unwrap();
     let mut buf = vec![0u8; 16];
     live_d.disks[0].read(131072, &mut buf, &mymkvm::pool::cache::ChunkCache::new(1 << 20)).unwrap();
-    assert_eq!(&buf, &pattern(4096, 7)[..16], "ro attach reads owner content");
+    assert_eq!(&buf, &pattern(4096, 7)[..16], "ro attach reads disk content");
     assert!(live_d.disks[0].write(131072, b"nope").is_err(), "ro attach rejects writes");
-    assert!(pool.start_live(&a.id).is_err(), "owner blocked while ro readers attached");
+    assert!(pool.start_live(&a.id).is_err(), "writer blocked while ro readers attached");
     live_d.stop();
     live_d2.stop();
 
-    // --- after detaching everything, A can run, be deleted, and B's clone survives GC ---
-    let mut c_off = pool.read_meta(&c.id).unwrap();
-    c_off.disks[0].source.clear();
-    c_off.disks[0].mode.clear();
-    pool.materialize_clones(&mut c_off).unwrap();
-    pool.save_meta(&c_off).unwrap();
-    for id in [&d.id, &d2.id] {
-        let mut m = pool.read_meta(id).unwrap();
-        m.disks[0].source.clear();
-        m.disks[0].mode.clear();
-        pool.materialize_clones(&mut m).unwrap();
-        pool.save_meta(&m).unwrap();
-    }
-    assert!(pool.disk_refs_to(&a.id).is_empty());
+    // --- deleting the VM keeps its pool disk; GC keeps disk content; disk deletable once detached ---
     pool.delete_vm(&a.id).unwrap();
     pool.gc().unwrap();
-    assert_eq!(read_disk(&pool, &b.id, 0, 65536, 4096), pattern(4096, 9), "clone survives source deletion + GC");
-    assert_eq!(read_disk(&pool, &b.id, 0, 4096, 8192), a_before, "clone keeps cloned base after GC");
+    assert_eq!(read_disk(&pool, &c.id, 0, 131072, 4096), pattern(4096, 7), "pool disk survives VM deletion + GC");
+    assert_eq!(read_disk(&pool, &b.id, 0, 65536, 4096), pattern(4096, 9), "clone intact after source VM deleted");
+    // detach from C, D, D2 then delete the disk
+    pool.delete_vm(&c.id).unwrap();
+    pool.delete_vm(&d.id).unwrap();
+    pool.delete_vm(&d2.id).unwrap();
+    pool.delete_disk(&a_disk.id).unwrap();
+    pool.gc().unwrap();
+    assert_eq!(read_disk(&pool, &b.id, 0, 4096, 8192), a_before, "clone keeps its base after original disk deleted + GC");
     let _ = fs::remove_dir_all(&pool.data_dir);
+}
+
+#[test]
+fn legacy_layout_migrates_to_named_pool_disks() {
+    use mymkvm::pool::map::DiskMap;
+    let (p, pool) = setup("legacy");
+    // craft an old-layout VM: vms/aaaa9001/{meta,disk0.map} with meta lacking disk ids
+    let vdir = pool.vm_dir("aaaa9001");
+    fs::create_dir_all(vdir.join("snapshots/s0")).unwrap();
+    let legacy_meta = "id = \"aaaa9001\"\nname = \"legacy\"\narch = \"x86_64\"\nram_mb = 256\nvcpus = 1\ndisks = [{ kind = \"pool\", size_mb = 4 }]\n";
+    fs::write(vdir.join("meta"), legacy_meta).unwrap();
+    let map = DiskMap::new(4 * 1024 * 1024);
+    map.write_file(&vdir.join("disk0.map")).unwrap();
+    // snapshot copy from the old layout
+    map.write_file(&vdir.join("snapshots/s0/disk0.map")).unwrap();
+    fs::write(vdir.join("snapshots/s0/meta"), legacy_meta).unwrap();
+    // second legacy VM attaching the first one's disk read-only (old `source = vmid:idx` layout)
+    let vdir2 = pool.vm_dir("aaaa9002");
+    fs::create_dir_all(&vdir2).unwrap();
+    let legacy_meta2 = "id = \"aaaa9002\"\nname = \"legacy2\"\narch = \"x86_64\"\nram_mb = 256\nvcpus = 1\ndisks = [{ kind = \"pool\", size_mb = 4, source = \"aaaa9001:0\", mode = \"ro\" }]\n";
+    fs::write(vdir2.join("meta"), legacy_meta2).unwrap();
+    drop(pool);
+    // re-open triggers migration
+    let pool = Pool::open_or_init(&p.data).unwrap();
+    let disks = pool.list_disks();
+    assert_eq!(disks.len(), 1, "one pool disk created: {disks:?}");
+    assert_eq!(disks[0].name, "legacy-disk0");
+    assert_eq!(disks[0].size_mb, 4);
+    let a = pool.read_meta("aaaa9001").unwrap();
+    let b = pool.read_meta("aaaa9002").unwrap();
+    assert_eq!(a.disks[0].disk, disks[0].id);
+    assert!(a.disks[0].source.is_empty() && a.disks[0].mode.is_empty());
+    assert_eq!(b.disks[0].disk, disks[0].id, "legacy source ref resolved to the same pool disk");
+    assert!(b.disks[0].readonly, "ro attach preserved");
+    assert!(!vdir.join("disk0.map").exists(), "old per-VM map moved into the pool disk dir");
+    assert_eq!(pool.disk_attached_by(&disks[0].id).len(), 2);
+    // snapshot meta rewritten to reference the pool disk; rollback works
+    let smeta = mymkvm::vm::load_meta(&vdir.join("snapshots/s0/meta")).unwrap();
+    assert_eq!(smeta.disks[0].disk, disks[0].id);
+    // delete the legacy VM: disk survives (still attached to the second VM)
+    pool.delete_vm("aaaa9001").unwrap();
+    assert!(pool.delete_disk(&disks[0].id).is_err());
+    let _ = fs::remove_dir_all(&p.data);
 }
 
 #[test]
@@ -450,7 +492,8 @@ fn torn_delta_tail_is_tolerated() {
     live.flush_all();
     live.stop();
     // append junk to the segment file
-    let seg = mymkvm::pool::delta::list_segments(&pool.vm_dir("abcd0001"), 0)[0].1.clone();
+    let did = pool.read_meta("abcd0001").unwrap().disks[0].disk.clone();
+    let seg = pool.disk_deltas(&did)[0].1.clone();
     let mut f = fs::OpenOptions::new().append(true).open(&seg).unwrap();
     use std::io::Write;
     f.write_all(b"\x01\x02\x03partial-garbage").unwrap();
@@ -465,7 +508,9 @@ fn torn_delta_tail_is_tolerated() {
 fn multi_disk_vm() {
     let (_p, pool) = setup("multidisk");
     let mut m = VmMeta::new_default("1234abcd".into(), "multi".into(), "x86_64".into());
-    m.disks = vec![DiskCfg::pool(2), DiskCfg::pool(3)];
+    let d1 = pool.create_disk("multi-d0", 2).unwrap();
+    let d2 = pool.create_disk("multi-d1", 3).unwrap();
+    m.disks = vec![DiskCfg::attach(d1.id), DiskCfg::attach(d2.id)];
     pool.create_vm(&m).unwrap();
     let live = pool.start_live("1234abcd").unwrap();
     assert_eq!(live.disks.len(), 2);

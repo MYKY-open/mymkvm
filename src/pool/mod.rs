@@ -99,6 +99,20 @@ fn d_mode_chunked() -> String {
     "chunked".into()
 }
 
+/// A named, pool-level disk object (`pool/disks/<id>/{disk.toml,disk.map,delta logs}`).
+/// Disks are created/managed in the Pool tab; VMs only reference them by id.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct PoolDisk {
+    pub id: String,
+    pub name: String,
+    pub size_mb: u64,
+    #[serde(default)]
+    pub created_unix: u64,
+    /// Provenance of clones: name of the source disk at clone time.
+    #[serde(default)]
+    pub cloned_from: String,
+}
+
 #[derive(Clone)]
 pub struct Pool {
     pub data_dir: PathBuf,
@@ -212,7 +226,7 @@ impl Pool {
     /// created with `mode` ("chunked" or "flat"; default "chunked").
     pub fn open_or_init_mode(data_dir: &Path, mode: Option<&str>) -> Result<Pool, String> {
         let root = data_dir.join("pool");
-        for d in [root.clone(), root.join("objects"), root.join("segments"), root.join("vms"), root.join("tmp")] {
+        for d in [root.clone(), root.join("objects"), root.join("segments"), root.join("vms"), root.join("disks"), root.join("tmp")] {
             fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
         // clean temp leftovers anywhere under the pool (objects/<aa>/, vms/<vmid>/, snapshots/, ...)
@@ -249,7 +263,11 @@ impl Pool {
         }
         let objects = ObjectStore::new(root.join("objects"));
         let segs = seg::SegStore::new(root.join("segments"));
-        Ok(Pool { data_dir: data_dir.to_path_buf(), root, objects, segs, manifest })
+        let pool = Pool { data_dir: data_dir.to_path_buf(), root, objects, segs, manifest };
+        if let Err(e) = pool.migrate_legacy_disks() {
+            eprintln!("mymkvm: legacy disk migration: {e}");
+        }
+        Ok(pool)
     }
 
     pub fn from_paths(paths: &Paths) -> Result<Pool, String> {
@@ -365,7 +383,7 @@ impl Pool {
         vm::save_meta(&self.meta_path(&meta.id), meta)
     }
 
-    /// Create VM dir, write meta and initial (all-zero) maps for pool disks.
+    /// Create VM dir + meta (disks are separate pool objects referenced by id).
     pub fn create_vm(&self, meta: &VmMeta) -> Result<(), String> {
         if meta.id.is_empty() || !meta.id.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err("bad vm id".into());
@@ -373,144 +391,251 @@ impl Pool {
         if crate::vm::target_for_arch(&meta.arch).is_none() {
             return Err(format!("unknown arch {}", meta.arch));
         }
-        let dir = self.vm_dir(&meta.id);
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let mut m = meta.clone();
-        // write meta first (clone materialization needs to resolve foreign sources via meta files)
-        self.save_meta(&m)?;
-        self.materialize_clones(&mut m)?;
-        self.save_meta(&m)?;
-        Ok(())
+        self.validate_attachments(&m)?;
+        self.sync_attach_sizes(&mut m);
+        let dir = self.vm_dir(&m.id);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        self.save_meta(&m)
     }
 
-    /// Other VMs' disks that reference `vmid` as their source (attach-rw/ro or pending clone).
-    pub fn disk_refs_to(&self, vmid: &str) -> Vec<(String, usize, String)> {
-        let mut out = Vec::new();
-        let Ok(vms) = self.list_vms() else { return out };
-        for m in vms {
-            if m.id == vmid {
-                continue;
-            }
-            for (i, d) in m.disks.iter().enumerate() {
-                if let Some((sv, _)) = crate::vm::parse_source(&d.source) {
-                    if sv == vmid {
-                        out.push((m.id.clone(), i, d.source.clone()));
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    /// Delete a VM dir entirely. Objects it referenced become dead until GC.
-    /// Refused while another VM attaches one of this VM's disks (would break that VM).
+    /// Delete a VM dir entirely. Pool disks stay (they are pool objects; delete them in the Pool tab).
     pub fn delete_vm(&self, vmid: &str) -> Result<(), String> {
         let dir = self.vm_dir(vmid);
         if !dir.is_dir() {
             return Err(format!("no such VM {vmid}"));
-        }
-        let refs = self.disk_refs_to(vmid);
-        if !refs.is_empty() {
-            let list: Vec<String> = refs.iter().map(|(v, i, s)| format!("VM {v} disk{i} ← {s}")).collect();
-            return Err(format!("VM {vmid} has disks shared with other VMs ({}); detach them first", list.join(", ")));
         }
         fs::remove_dir_all(&dir).map_err(|e| format!("delete {}: {e}", dir.display()))?;
         let _ = fsutil::sync_dir(&self.vms_dir());
         Ok(())
     }
 
-    // ---------- maps ----------
+    // ---------- validation of VM disk attachments ----------
 
-    pub fn load_map(&self, vmid: &str, disk: usize) -> Result<DiskMap, String> {
-        DiskMap::read_file(&self.map_path(vmid, disk))
-    }
-
-    pub fn save_map(&self, vmid: &str, disk: usize, map: &DiskMap) -> Result<(), String> {
-        map.write_file(&self.map_path(vmid, disk))
-    }
-
-    /// Create an all-zero map for a disk if it does not exist yet (newly appended disk).
-    pub fn ensure_map(&self, vmid: &str, disk: usize, size: u64) -> Result<(), String> {
-        if !self.map_path(vmid, disk).exists() {
-            DiskMap::new(size).write_file(&self.map_path(vmid, disk))?;
+    /// Check every pool attachment: id set, disk exists, no duplicate disk in one VM.
+    pub fn validate_attachments(&self, meta: &VmMeta) -> Result<(), String> {
+        let mut seen = std::collections::HashSet::new();
+        for (i, d) in meta.disks.iter().enumerate() {
+            if d.kind != DiskKind::Pool {
+                continue;
+            }
+            let id = d.disk.trim();
+            if id.is_empty() {
+                return Err(format!("disk{i}: no pool disk selected (create one in the Pool tab first)"));
+            }
+            if !seen.insert(id.to_string()) {
+                return Err(format!("disk{i}: pool disk {id} is attached twice to this VM"));
+            }
+            if !self.disk_meta_path(id).is_file() {
+                return Err(format!("disk{i}: pool disk {id} not found"));
+            }
         }
         Ok(())
     }
 
-    /// Resolve a pool disk to the VM + index that owns its map file (follows attach sources).
-    pub fn resolve_disk(&self, meta: &VmMeta, disk: usize) -> Result<crate::vm::ResolvedDisk, String> {
-        crate::vm::resolve_disk_ref(meta, disk, &|id| self.read_meta(id).ok())
+    /// Mirror pool disk sizes into the attachment entries (display cache).
+    pub fn sync_attach_sizes(&self, meta: &mut VmMeta) {
+        for d in &mut meta.disks {
+            if d.kind == DiskKind::Pool {
+                if let Ok(pd) = self.read_disk(d.disk.trim()) {
+                    d.size_mb = pd.size_mb;
+                }
+            }
+        }
     }
 
-    /// Map file path of a pool disk after resolving shared sources.
-    pub fn resolved_map_path(&self, meta: &VmMeta, disk: usize) -> Result<PathBuf, String> {
-        let r = self.resolve_disk(meta, disk)?;
-        Ok(self.map_path(&r.owner_vmid, r.owner_disk))
+    // ---------- pool disks (named, pool-level objects) ----------
+
+    pub fn disks_dir(&self) -> PathBuf {
+        self.root.join("disks")
+    }
+    pub fn disk_dir(&self, id: &str) -> PathBuf {
+        self.disks_dir().join(id)
+    }
+    pub fn disk_meta_path(&self, id: &str) -> PathBuf {
+        self.disk_dir(id).join("disk.toml")
+    }
+    pub fn disk_map_path(&self, id: &str) -> PathBuf {
+        self.disk_dir(id).join("disk.map")
     }
 
-    /// Load a pool disk's map, following shared sources.
+    pub fn list_disks(&self) -> Vec<PoolDisk> {
+        let mut out = Vec::new();
+        let Ok(rd) = fs::read_dir(self.disks_dir()) else { return out };
+        for de in rd.flatten() {
+            let mp = de.path().join("disk.toml");
+            if mp.is_file() {
+                if let Ok(s) = fs::read_to_string(&mp) {
+                    if let Ok(d) = vm::from_toml::<PoolDisk>(&s) {
+                        out.push(d);
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
+        out
+    }
+
+    pub fn read_disk(&self, id: &str) -> Result<PoolDisk, String> {
+        let mp = self.disk_meta_path(id);
+        let s = fs::read_to_string(&mp).map_err(|e| format!("pool disk {id}: {e}"))?;
+        vm::from_toml::<PoolDisk>(&s).map_err(|e| format!("bad pool disk {id}: {e}"))
+    }
+
+    pub fn save_disk(&self, d: &PoolDisk) -> Result<(), String> {
+        let s = vm::to_toml(d)?;
+        fsutil::atomic_write(&self.disk_meta_path(&d.id), s.as_bytes()).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn new_disk_id(&self) -> String {
+        let mut id = random_hex(4);
+        while self.disk_dir(&id).exists() {
+            id = random_hex(4);
+        }
+        id
+    }
+
+    /// Create a new named pool disk (all-zero map).
+    pub fn create_disk(&self, name: &str, size_mb: u64) -> Result<PoolDisk, String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("disk name must not be empty".into());
+        }
+        if name.chars().count() > 64 {
+            return Err("disk name too long (max 64 chars)".into());
+        }
+        if size_mb < 1 {
+            return Err("disk size must be at least 1 MiB".into());
+        }
+        fs::create_dir_all(self.disks_dir()).map_err(|e| e.to_string())?;
+        let d = PoolDisk { id: self.new_disk_id(), name: name.to_string(), size_mb, created_unix: now_unix(), cloned_from: String::new() };
+        fs::create_dir_all(self.disk_dir(&d.id)).map_err(|e| e.to_string())?;
+        DiskMap::new(size_mb * 1024 * 1024).write_file(&self.disk_map_path(&d.id))?;
+        self.save_disk(&d)?;
+        let _ = fsutil::sync_dir(&self.disks_dir());
+        Ok(d)
+    }
+
+    /// Create a new named pool disk as an instant copy-on-write clone of `src_id`
+    /// (map copied, objects/segments shared; independent afterwards).
+    pub fn clone_disk(&self, src_id: &str, name: &str) -> Result<PoolDisk, String> {
+        let src = self.read_disk(src_id)?;
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("disk name must not be empty".into());
+        }
+        let map = self.load_disk_map(src_id)?;
+        let d = PoolDisk {
+            id: self.new_disk_id(),
+            name: name.to_string(),
+            size_mb: map.size.div_ceil(1024 * 1024),
+            created_unix: now_unix(),
+            cloned_from: src.name.clone(),
+        };
+        fs::create_dir_all(self.disk_dir(&d.id)).map_err(|e| e.to_string())?;
+        map.write_file(&self.disk_map_path(&d.id))?;
+        self.save_disk(&d)?;
+        let _ = fsutil::sync_dir(&self.disks_dir());
+        Ok(d)
+    }
+
+    /// Delete a pool disk. Refused while any VM attaches it.
+    pub fn delete_disk(&self, id: &str) -> Result<(), String> {
+        let d = self.read_disk(id)?;
+        let users = self.disk_attached_by(id);
+        if !users.is_empty() {
+            let list: Vec<String> = users.iter().map(|(v, i, _)| format!("VM {v} disk{i}")).collect();
+            return Err(format!("disk '{}' ({id}) is attached to {}; detach it there first", d.name, list.join(", ")));
+        }
+        let dir = self.disk_dir(id);
+        fs::remove_dir_all(&dir).map_err(|e| format!("delete {}: {e}", dir.display()))?;
+        let _ = fsutil::sync_dir(&self.disks_dir());
+        Ok(())
+    }
+
+    /// Rename a pool disk (label only; attachments keep working by id).
+    pub fn rename_disk(&self, id: &str, new_name: &str) -> Result<(), String> {
+        let new_name = new_name.trim();
+        if new_name.is_empty() {
+            return Err("disk name must not be empty".into());
+        }
+        let mut d = self.read_disk(id)?;
+        d.name = new_name.to_string();
+        self.save_disk(&d)
+    }
+
+    /// (vmid, disk index, readonly) of every VM that attaches pool disk `id`.
+    pub fn disk_attached_by(&self, id: &str) -> Vec<(String, usize, bool)> {
+        let mut out = Vec::new();
+        let Ok(vms) = self.list_vms() else { return out };
+        for m in vms {
+            for (i, d) in m.disks.iter().enumerate() {
+                if d.kind == DiskKind::Pool && d.disk.trim() == id {
+                    out.push((m.id.clone(), i, d.readonly));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn load_disk_map(&self, id: &str) -> Result<DiskMap, String> {
+        DiskMap::read_file(&self.disk_map_path(id))
+    }
+
+    pub fn save_disk_map(&self, id: &str, map: &DiskMap) -> Result<(), String> {
+        map.write_file(&self.disk_map_path(id))
+    }
+
+    /// Unfolded delta segments of a pool disk.
+    pub fn disk_deltas(&self, id: &str) -> Vec<(u32, PathBuf)> {
+        delta::list_segments(&self.disk_dir(id), 0)
+    }
+
+    pub fn has_disk_deltas(&self, id: &str) -> bool {
+        !self.disk_deltas(id).is_empty()
+    }
+
+    // ---------- VM attachment → pool disk adapters ----------
+
+    /// Pool disk id attached at `meta.disks[disk]`.
+    pub fn vm_disk_id(&self, meta: &VmMeta, disk: usize) -> Result<String, String> {
+        let d = meta.disks.get(disk).ok_or_else(|| format!("VM {} has no disk{disk}", meta.id))?;
+        if d.kind != DiskKind::Pool {
+            return Err(format!("disk{disk} of VM {} is not a pool disk", meta.id));
+        }
+        let id = d.disk.trim();
+        if id.is_empty() {
+            return Err(format!("disk{disk} of VM {} is not attached to a pool disk", meta.id));
+        }
+        Ok(id.to_string())
+    }
+
+    fn vm_disk_id_by_vmid(&self, vmid: &str, disk: usize) -> Result<String, String> {
+        let meta = self.read_meta(vmid)?;
+        self.vm_disk_id(&meta, disk)
+    }
+
+    pub fn load_map(&self, vmid: &str, disk: usize) -> Result<DiskMap, String> {
+        let id = self.vm_disk_id_by_vmid(vmid, disk)?;
+        self.load_disk_map(&id)
+    }
+
+    pub fn save_map(&self, vmid: &str, disk: usize, map: &DiskMap) -> Result<(), String> {
+        let id = self.vm_disk_id_by_vmid(vmid, disk)?;
+        self.save_disk_map(&id, map)
+    }
+
+    /// Load the map of a VM's attached pool disk (meta already in hand).
     pub fn load_map_for(&self, meta: &VmMeta, disk: usize) -> Result<DiskMap, String> {
-        DiskMap::read_file(&self.resolved_map_path(meta, disk)?)
+        let id = self.vm_disk_id(meta, disk)?;
+        self.load_disk_map(&id)
     }
 
-    /// Write a pool disk's map at its resolved location (owner map for attached disks).
-    pub fn save_map_for(&self, meta: &VmMeta, disk: usize, map: &DiskMap) -> Result<(), String> {
-        map.write_file(&self.resolved_map_path(meta, disk)?)
-    }
-
-    /// Validate + apply shared-disk entries of `meta` before it is saved:
-    /// - pending `clone` disks: copy the source map into this VM's own `diskN.map`, then make
-    ///   the config a normal own disk (`cloned_from` keeps the provenance label);
-    /// - attached `rw`/`ro` disks: drop any stale own map file, sync `size_mb` from the source;
-    /// - own pool disks: create a zero map when missing.
-    pub fn materialize_clones(&self, meta: &mut VmMeta) -> Result<(), String> {
-        for i in 0..meta.disks.len() {
-            let d = meta.disks[i].clone();
-            if d.kind != DiskKind::Pool {
-                continue;
-            }
-            let src = d.source.trim().to_string();
-            let mode = d.mode.trim().to_string();
-            if src.is_empty() {
-                // own disk: make sure a map exists
-                if !self.map_path(&meta.id, i).exists() {
-                    DiskMap::new(d.size_mb.max(1) * 1024 * 1024).write_file(&self.map_path(&meta.id, i))?;
-                }
-                continue;
-            }
-            let (vid, idx) = crate::vm::parse_source(&src)
-                .ok_or_else(|| format!("disk{i}: bad source '{src}' (expected vmid:disk)"))?;
-            let src_meta = self.read_meta(&vid).map_err(|_| format!("disk{i}: source VM {vid} not found"))?;
-            let r = self.resolve_disk(&src_meta, idx).map_err(|e| format!("disk{i}: {e}"))?;
-            if r.owner_vmid == meta.id && r.owner_disk == i {
-                return Err(format!("disk{i}: cannot reference itself"));
-            }
-            match mode.as_str() {
-                "clone" => {
-                    let map = self.load_map(&r.owner_vmid, r.owner_disk)?;
-                    let mb = map.size.div_ceil(1024 * 1024);
-                    map.write_file(&self.map_path(&meta.id, i))?;
-                    let dir = self.vm_dir(&meta.id);
-                    for (_, p) in delta::list_segments(&dir, i) {
-                        let _ = std::fs::remove_file(p);
-                    }
-                    let d = &mut meta.disks[i];
-                    d.size_mb = mb;
-                    d.cloned_from = src;
-                    d.source.clear();
-                    d.mode.clear();
-                }
-                "rw" | "ro" => {
-                    let size = self.load_map(&r.owner_vmid, r.owner_disk).map(|m| m.size).unwrap_or(0);
-                    let _ = std::fs::remove_file(self.map_path(&meta.id, i));
-                    let d = &mut meta.disks[i];
-                    if size > 0 {
-                        d.size_mb = size.div_ceil(1024 * 1024);
-                    }
-                    d.cloned_from.clear();
-                }
-                other => return Err(format!("disk{i}: unknown source mode '{other}' (clone|rw|ro)")),
-            }
+    /// Create a zero map for an attachment if the pool disk's map is missing (defensive).
+    pub fn ensure_map(&self, vmid: &str, disk: usize, size: u64) -> Result<(), String> {
+        let id = self.vm_disk_id_by_vmid(vmid, disk)?;
+        if !self.disk_map_path(&id).exists() {
+            DiskMap::new(size).write_file(&self.disk_map_path(&id))?;
         }
         Ok(())
     }
@@ -525,14 +650,148 @@ impl Pool {
             .collect()
     }
 
-    /// True while the VM has unfolded delta segments (crash leftovers / not yet folded).
+    /// True while the disk attached at (vmid, disk) has unfolded delta segments.
     pub fn has_deltas(&self, vmid: &str, disk: usize) -> bool {
-        !delta::list_segments(&self.vm_dir(vmid), disk).is_empty()
+        match self.vm_disk_id_by_vmid(vmid, disk) {
+            Ok(id) => self.has_disk_deltas(&id),
+            Err(_) => false,
+        }
     }
 
-    /// Auto-GC after a fold: if enabled, dead objects exceed the threshold and no VM holds the
-    /// pool (exclusive lock is free), run GC. Returns `None` when skipped (disabled / below
-    /// threshold / another VM is running).
+    // ---------- legacy layout migration (per-VM `vms/<id>/disk<N>.map` → pool disks) ----------
+
+    /// One-time migration of old per-VM disk maps (`vms/<vmid>/disk<N>.map` + delta logs) into
+    /// named pool disks, including the short-lived `source = vmid:disk` sharing layout.
+    fn migrate_legacy_disks(&self) -> Result<(), String> {
+        let vms = self.list_vms()?;
+        let legacy = |m: &VmMeta| m.disks.iter().any(|d| d.kind == DiskKind::Pool && d.disk.trim().is_empty());
+        if !vms.iter().any(legacy) {
+            return Ok(());
+        }
+        // pass 1: give every legacy/vm-owned pool disk a pool disk object
+        // map (vmid, disk idx) -> existing or new pool disk id
+        let mut mapping: std::collections::HashMap<(String, usize), String> = std::collections::HashMap::new();
+        for m in &vms {
+            for (i, d) in m.disks.iter().enumerate() {
+                if d.kind != DiskKind::Pool {
+                    continue;
+                }
+                let legacy_own = d.disk.trim().is_empty() && (d.source.trim().is_empty() || d.mode.trim() == "clone");
+                if !legacy_own {
+                    continue;
+                }
+                let id = self.new_disk_id();
+                let dir = self.disk_dir(&id);
+                fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                let old_map = self.map_path(&m.id, i);
+                let new_map = self.disk_map_path(&id);
+                let size = if old_map.is_file() {
+                    fs::rename(&old_map, &new_map).map_err(|e| format!("move {}: {e}", old_map.display()))?;
+                    DiskMap::read_file(&new_map).map(|mp| mp.size).unwrap_or(d.size_mb * 1024 * 1024)
+                } else {
+                    let bytes = d.size_mb.max(1) * 1024 * 1024;
+                    DiskMap::new(bytes).write_file(&new_map)?;
+                    bytes
+                };
+                // move delta logs (disk<i>.delta-<seq>.log → disk0.delta-<seq>.log in the disk dir)
+                let vdir = self.vm_dir(&m.id);
+                if let Ok(rd) = fs::read_dir(&vdir) {
+                    let pfx = format!("disk{i}.delta-");
+                    for de in rd.flatten() {
+                        let name = de.file_name().to_string_lossy().to_string();
+                        if let Some(rest) = name.strip_prefix(&pfx) {
+                            let dst = dir.join(format!("disk0.delta-{rest}"));
+                            let _ = fs::rename(de.path(), dst);
+                        }
+                    }
+                }
+                let pd = PoolDisk {
+                    id: id.clone(),
+                    name: format!("{}-disk{i}", if m.name.trim().is_empty() { m.id.as_str() } else { m.name.trim() }),
+                    size_mb: size.div_ceil(1024 * 1024),
+                    created_unix: now_unix(),
+                    cloned_from: String::new(),
+                };
+                self.save_disk(&pd)?;
+                mapping.insert((m.id.clone(), i), id);
+            }
+        }
+        // pass 2: rewrite metas (attachments resolve legacy source refs into pool disk ids)
+        for m in &vms {
+            if !legacy(m) {
+                continue;
+            }
+            let mut nm = m.clone();
+            for (i, d) in nm.disks.iter_mut().enumerate() {
+                if d.kind != DiskKind::Pool || !d.disk.trim().is_empty() {
+                    continue;
+                }
+                let mode = d.mode.trim().to_string();
+                let src = d.source.trim().to_string();
+                let id = if src.is_empty() {
+                    mapping.get(&(m.id.clone(), i)).cloned().ok_or_else(|| format!("VM {} disk{i}: no migrated disk", m.id))?
+                } else if mode == "rw" || mode == "ro" {
+                    let (sv, si) = crate::vm::parse_source(&src).ok_or_else(|| format!("bad legacy source {src}"))?;
+                    let id = mapping.get(&(sv.clone(), si)).cloned().ok_or_else(|| format!("legacy source {sv}:{si} not found"))?;
+                    d.readonly = mode == "ro";
+                    id
+                } else {
+                    // pending clone: the map was already copied by materialize_clones; pass 1 made it a disk
+                    let id = mapping.get(&(m.id.clone(), i)).cloned().ok_or_else(|| format!("VM {} disk{i}: no migrated clone", m.id))?;
+                    if let Ok(mut pd) = self.read_disk(&id) {
+                        pd.cloned_from = d.cloned_from.clone();
+                        let _ = self.save_disk(&pd);
+                    }
+                    id
+                };
+                d.disk = id;
+                d.source.clear();
+                d.mode.clear();
+                d.cloned_from.clear();
+                if let Ok(pd) = self.read_disk(d.disk.trim()) {
+                    d.size_mb = pd.size_mb;
+                }
+            }
+            self.save_meta(&nm)?;
+            // snapshots: rewrite their meta copies the same way (maps stay disk<idx>.map)
+            if let Ok(rd) = fs::read_dir(self.snapshots_dir(&m.id)) {
+                for de in rd.flatten() {
+                    let sm = de.path().join("meta");
+                    if let Ok(mut smeta) = vm::load_meta(&sm) {
+                        let before = vm::to_toml(&smeta)?;
+                        for (i, d) in smeta.disks.iter_mut().enumerate() {
+                            if d.kind != DiskKind::Pool || !d.disk.trim().is_empty() {
+                                continue;
+                            }
+                            let mode = d.mode.trim().to_string();
+                            let src = d.source.trim().to_string();
+                            let id = if src.is_empty() {
+                                mapping.get(&(m.id.clone(), i)).cloned()
+                            } else if mode == "rw" || mode == "ro" {
+                                crate::vm::parse_source(&src).and_then(|(sv, si)| mapping.get(&(sv, si)).cloned())
+                            } else {
+                                mapping.get(&(m.id.clone(), i)).cloned()
+                            };
+                            if let Some(id) = id {
+                                d.readonly = mode == "ro";
+                                d.disk = id;
+                                d.source.clear();
+                                d.mode.clear();
+                                d.cloned_from.clear();
+                            }
+                        }
+                        let after = vm::to_toml(&smeta)?;
+                        if before != after {
+                            let _ = fsutil::atomic_write(&sm, after.as_bytes());
+                        }
+                    }
+                }
+            }
+        }
+        let _ = fsutil::sync_dir(&self.disks_dir());
+        Ok(())
+    }
+
     pub fn auto_gc_if_needed(&self, cfg: &AutoGcConfig) -> Result<Option<gc::GcReport>, String> {
         if !cfg.auto_gc {
             return Ok(None);
@@ -597,34 +856,52 @@ impl Pool {
             }
         };
         let mut refs: HashMap<RefKey, (u64, Vec<u32>)> = HashMap::new();
-        let mut per: Vec<VmUsage> = Vec::with_capacity(vms.len());
+        let mut per: Vec<VmUsage> = vms.iter().map(|m| VmUsage { vmid: m.id.clone(), name: m.name.clone(), ..Default::default() }).collect();
+        // disk id -> VM indices attaching it
+        let mut attach: HashMap<String, Vec<u32>> = HashMap::new();
         for (vi, m) in vms.iter().enumerate() {
-            let mut u = VmUsage { vmid: m.id.clone(), name: m.name.clone(), ..Default::default() };
             for i in Pool::pool_disks(m) {
-                u.disks += 1;
-                if m.disks[i].is_attached() {
-                    // attached from another VM: its bytes are accounted under the owner
-                    continue;
+                if let Ok(id) = self.vm_disk_id(m, i) {
+                    let v = attach.entry(id).or_default();
+                    if !v.contains(&(vi as u32)) {
+                        v.push(vi as u32);
+                    }
                 }
-                if let Ok(map) = self.load_map_for(m, i) {
-                    u.logical += map.size;
-                    st.logical += map.size;
-                    for e in &map.extents {
-                        u.referenced_raw += e.len;
-                        st.referenced_raw_bytes += e.len;
-                        let ent = refs.entry(key_of(e)).or_insert((e.len, Vec::new()));
-                        if !ent.1.contains(&(vi as u32)) {
-                            ent.1.push(vi as u32);
+            }
+        }
+        for pd in &self.list_disks() {
+            let users = attach.get(&pd.id).cloned().unwrap_or_default();
+            if let Ok(map) = self.load_disk_map(&pd.id) {
+                st.logical += map.size;
+                for &vi in &users {
+                    if let Some(u) = per.get_mut(vi as usize) {
+                        u.disks += 1;
+                        u.logical += map.size;
+                    }
+                }
+                for e in &map.extents {
+                    st.referenced_raw_bytes += e.len;
+                    for &vi in &users {
+                        if let Some(u) = per.get_mut(vi as usize) {
+                            u.referenced_raw += e.len;
+                        }
+                    }
+                    let ent = refs.entry(key_of(e)).or_insert((e.len, Vec::new()));
+                    for &vi in &users {
+                        if !ent.1.contains(&vi) {
+                            ent.1.push(vi);
                         }
                     }
                 }
-                for (_, p) in delta::list_segments(&self.vm_dir(&m.id), i) {
-                    st.delta_bytes += fs::metadata(&p).map(|md| md.len()).unwrap_or(0);
-                }
             }
+            for (_, p) in self.disk_deltas(&pd.id) {
+                st.delta_bytes += fs::metadata(&p).map(|md| md.len()).unwrap_or(0);
+            }
+        }
+        for (vi, m) in vms.iter().enumerate() {
             if let Ok(rd) = fs::read_dir(self.snapshots_dir(&m.id)) {
                 for de in rd.flatten() {
-                    u.snapshots += 1;
+                    per[vi].snapshots += 1;
                     if let Ok(files) = fs::read_dir(de.path()) {
                         for fe in files.flatten() {
                             let n = fe.file_name();
@@ -643,7 +920,6 @@ impl Pool {
                     }
                 }
             }
-            per.push(u);
         }
         // attribution: exclusive -> owner, shared -> split (remainder to first)
         for (k, (raw, users)) in &refs {
@@ -687,60 +963,73 @@ impl Pool {
         Ok(st)
     }
 
-    /// Start serving one VM's pool disks over NBD on `data/run/<vmid>.nbd`.
-    /// Folds any leftover deltas first so reads see a clean base map.
+    /// Start serving one VM's attached pool disks over NBD on `data/run/<vmid>.nbd`.
+    /// Folds leftover deltas of write-attached disks first; takes per-disk locks.
     pub fn start_live(&self, vmid: &str) -> Result<LiveVm, String> {
         let meta = self.read_meta(vmid)?;
+        self.validate_attachments(&meta)?;
         // one live instance per VM (GUI or CLI launcher): flock data/run/<vmid>.run.lock
         let lock_path = self.data_dir.join("run").join(format!("{vmid}.run.lock"));
         let run_lock = match try_vm_run_lock(&lock_path).map_err(|e| format!("vm run lock: {e}"))? {
             Some(f) => f,
             None => return Err(format!("VM {vmid} is already running (locked by another mymkvm)")),
         };
-        // resolve every pool disk to its owning map (shared/attached disks point at another VM)
-        let mut resolved = Vec::new();
-        for d in Pool::pool_disks(&meta) {
-            let r = self.resolve_disk(&meta, d)?;
-            resolved.push((d, r));
-        }
-        // per-disk locks: attached-rw / own disks hold an exclusive lock on the owning map;
-        // read-only attachments take a shared lock (multiple readers ok, no writer while reading)
+        // per-disk locks: exclusive for write attachments, shared for read-only ones
         let lockdir = self.data_dir.join("run");
         let mut disk_locks = Vec::new();
-        for (d, r) in &resolved {
-            let lp = lockdir.join(format!("disk-{}-{}.lock", r.owner_vmid, r.owner_disk));
-            match try_flock(&lp, !r.readonly).map_err(|e| format!("disk lock: {e}"))? {
+        for (i, d) in meta.disks.iter().enumerate() {
+            if d.kind != DiskKind::Pool {
+                continue;
+            }
+            let id = d.disk.trim();
+            let lp = lockdir.join(format!("disk-{id}.lock"));
+            match try_flock(&lp, !d.readonly).map_err(|e| format!("disk lock: {e}"))? {
                 Some(f) => disk_locks.push(f),
                 None => {
-                    return Err(if r.readonly {
-                        format!(
-                            "disk{d} ({}:{}) cannot be attached read-only: the disk is in use by another running VM",
-                            r.owner_vmid, r.owner_disk
-                        )
+                    let name = self.read_disk(id).map(|p| p.name).unwrap_or_else(|_| id.to_string());
+                    return Err(if d.readonly {
+                        format!("disk{i} ('{name}') cannot be attached read-only: the disk is in use by another running VM")
                     } else {
-                        format!("disk{d} ({}:{}) is in use by another running VM (attached or owner running)", r.owner_vmid, r.owner_disk)
+                        format!("disk{i} ('{name}') is in use by another running VM (attached read-write or owner running)")
                     });
                 }
             }
         }
-        // stale deltas from a crash / earlier run: fold them into the map first
-        self.fold_vm(vmid)?;
+        // stale deltas: write attachments fold them now; read-only ones cannot write the map
+        for (i, d) in meta.disks.iter().enumerate() {
+            if d.kind != DiskKind::Pool {
+                continue;
+            }
+            let id = d.disk.trim();
+            if d.readonly {
+                if self.has_disk_deltas(id) {
+                    let name = self.read_disk(id).map(|p| p.name).unwrap_or_else(|_| id.to_string());
+                    return Err(format!("disk{i} ('{name}') has unfolded deltas from a previous run; start it read-write once to fold them"));
+                }
+            } else {
+                self.fold_disk_id(id)?;
+            }
+        }
         let mut disks = Vec::new();
-        for (d, r) in &resolved {
-            let map = self.load_map(&r.owner_vmid, r.owner_disk)?;
-            let export = format!("disk{d}");
+        for (i, d) in meta.disks.iter().enumerate() {
+            if d.kind != DiskKind::Pool {
+                continue;
+            }
+            let id = d.disk.trim();
+            let map = self.load_disk_map(id)?;
+            let export = format!("disk{i}");
             let ld = nbd::LiveDisk::new_mode(
                 export,
-                *d,
+                0,
                 map,
                 self.objects.clone(),
                 self.segs.clone(),
                 self.is_flat(),
                 nbd::FlushMode::parse(&meta.disk_flush),
-                self.vm_dir(vmid),
-                r.readonly,
+                self.disk_dir(id),
+                d.readonly,
             )
-            .map_err(|e| format!("open live delta for disk{d}: {e}"))?;
+            .map_err(|e| format!("open live delta for disk{i}: {e}"))?;
             disks.push(ld);
         }
         let socket = self.data_dir.join("run").join(format!("{vmid}.nbd"));

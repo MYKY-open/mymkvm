@@ -692,19 +692,12 @@ pub fn collect_free_ranges(map: &DiskMap, bk: &Backing) -> Result<(Vec<(u64, u64
 }
 
 impl Pool {
-    /// Offline free-space trim (host-side TRIM): zero the clusters the guest filesystem marks
-    /// free, then fold. The VM must be stopped. Run GC afterwards to reclaim old objects.
-    pub fn trim_free_space(&self, vmid: &str, disk: usize) -> Result<TrimReport, String> {
-        let meta = self.read_meta(vmid)?;
-        match meta.disks.get(disk) {
-            Some(d) if d.kind == crate::vm::DiskKind::Pool => {
-                if d.is_attached() {
-                    return Err(format!("disk{disk} is attached from {}{}; trim it on the owning VM", d.source, if d.mode.trim() == "ro" { " (read-only)" } else { "" }));
-                }
-            }
-            _ => return Err(format!("disk{disk} is not a pool disk")),
-        }
-        let map = self.load_map_for(&meta, disk)?;
+    /// Offline free-space trim (host-side TRIM) of a named pool disk: zero the clusters the
+    /// guest filesystem marks free, then fold. No VM may be running. Run GC afterwards.
+    pub fn trim_disk_id(&self, id: &str) -> Result<TrimReport, String> {
+        self.read_disk(id)?;
+        self.fold_disk_id(id)?;
+        let map = self.load_disk_map(id)?;
         let bk = self.backing();
         let (ranges, parts, warnings) = collect_free_ranges(&map, &bk)?;
         let free_bytes: u64 = ranges.iter().map(|(a, b)| b - a).sum();
@@ -719,9 +712,9 @@ impl Pool {
             rep.extents_after = map.extents.len();
             return Ok(rep);
         }
-        let dir = self.vm_dir(vmid);
+        let dir = self.disk_dir(id);
         {
-            let mut w = DeltaWriter::create_with(&dir, disk, self.is_flat()).map_err(|e| format!("delta create: {e}"))?;
+            let mut w = DeltaWriter::create_with(&dir, 0, self.is_flat()).map_err(|e| format!("delta create: {e}"))?;
             for (a, b) in &ranges {
                 let mut pos = *a;
                 while pos < *b {
@@ -732,9 +725,16 @@ impl Pool {
             }
             w.sync().map_err(|e| format!("delta sync: {e}"))?;
         }
-        let fold = self.fold_disk(vmid, disk)?.ok_or("fold produced no report")?;
+        let fold = self.fold_disk_id(id)?.ok_or("fold produced no report")?;
         rep.fold_records = fold.records;
-        rep.extents_after = self.load_map(vmid, disk)?.extents.len();
+        rep.extents_after = self.load_disk_map(id)?.extents.len();
         Ok(rep)
+    }
+
+    /// Trim the pool disk attached at (vmid, disk) (adapter).
+    pub fn trim_free_space(&self, vmid: &str, disk: usize) -> Result<TrimReport, String> {
+        let meta = self.read_meta(vmid)?;
+        let id = self.vm_disk_id(&meta, disk)?;
+        self.trim_disk_id(&id)
     }
 }

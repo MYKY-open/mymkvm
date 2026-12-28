@@ -359,7 +359,12 @@ fn cmd_list(paths: &Paths) -> i32 {
             .disks
             .iter()
             .map(|d| match d.kind {
-                vm::DiskKind::Pool => format!("pool:{}M", d.size_mb),
+                vm::DiskKind::Pool => {
+                    match pool.read_disk(d.disk.trim()) {
+                        Ok(pd) => format!("{}({}M{})", pd.name, pd.size_mb, if d.readonly { ",ro" } else { "" }),
+                        Err(_) => format!("?{}", d.disk),
+                    }
+                }
                 vm::DiskKind::Image => format!("image:{}", d.path),
             })
             .collect();

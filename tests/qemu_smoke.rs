@@ -30,10 +30,11 @@ fn smoke_arch(paths: &Paths, arch: &str) {
     let mut meta = VmMeta::new_default(id.clone(), format!("smoke-{arch}"), arch.into());
     meta.ram_mb = 256;
     meta.vcpus = 1;
-    meta.disks = vec![DiskCfg::pool(64)];
+    let _ = pool.delete_vm(&id);
+    let d = pool.create_disk(&format!("smoke-{arch}-disk0"), 64).unwrap();
+    meta.disks = vec![DiskCfg::attach(d.id)];
     meta.guest_agent = true;
     meta.serial = true;
-    let _ = pool.delete_vm(&id);
     pool.create_vm(&meta).unwrap();
 
     let live = pool.start_live(&id).unwrap();

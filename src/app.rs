@@ -38,8 +38,8 @@ enum IoMode {
 }
 
 struct IoDialog {
-    vmid: String,
-    disk: usize,
+    disk_id: String,
+    disk_name: String,
     mode: IoMode,
     path: String,
     qcow2: bool,
@@ -50,7 +50,6 @@ struct NewVmForm {
     arch: String,
     vcpus: u32,
     ram_mb: u64,
-    disk_gb: u64,
 }
 
 struct VmRuntime {
@@ -72,11 +71,11 @@ enum Ev {
     BuildDone(Result<String, String>),
     FirmwareLog(String),
     FirmwareDone(Result<String, String>),
-    ImportDone { vmid: String, disk: usize, res: Result<String, String> },
-    TrimDone { vmid: String, disk: usize, res: Result<(String, Vec<String>), String> },
+    ImportDone { disk: String, res: Result<(String, bool), String> },
+    TrimDone { disk: String, res: Result<(String, Vec<String>), String> },
     UdevDone(Result<String, String>),
     ExportDone { res: Result<String, String> },
-    ResizeDone { vmid: String, res: Result<String, String> },
+    ResizeDone { disk: String, res: Result<String, String> },
 }
 
 pub struct App {
@@ -107,6 +106,14 @@ pub struct App {
     /// fresh pool (no manifest yet): ask which storage mode to use
     ask_pool_mode: bool,
     trim_busy: bool,
+    /// Pool-level named disks (managed in the Pool tab).
+    disks: Vec<crate::pool::PoolDisk>,
+    new_disk_name: String,
+    new_disk_gb: f64,
+    disk_clone: Option<(String, String)>,
+    disk_rename: Option<(String, String)>,
+    disk_delete: Option<String>,
+    disk_resize_draft: HashMap<String, f64>,
     usb_picker: bool,
     udev_busy: bool,
     // pool tab
@@ -194,6 +201,13 @@ impl App {
             autogc,
             ask_pool_mode: fresh_pool,
             trim_busy: false,
+            disks: Vec::new(),
+            new_disk_name: String::new(),
+            new_disk_gb: 20.0,
+            disk_clone: None,
+            disk_rename: None,
+            disk_delete: None,
+            disk_resize_draft: HashMap::new(),
             usb_picker: false,
             udev_busy: false,
             gc_busy: false,
@@ -231,6 +245,7 @@ impl App {
 
     fn refresh_vms(&mut self) {
         self.vms = self.pool.list_vms().unwrap_or_default();
+        self.disks = self.pool.list_disks();
         if let Some(sel) = &self.selected {
             if !self.vms.iter().any(|v| &v.id == sel) {
                 self.selected = None;
@@ -444,73 +459,17 @@ impl App {
             Err(e) => return Err(format!("hostfwd: {e}")),
         }
         for d in &draft.disks {
-            if d.kind == DiskKind::Pool && d.size_mb < 1 && d.source.trim().is_empty() {
-                return Err("pool disk size must be at least 1 MiB".into());
-            }
             if d.kind == DiskKind::Image && d.path.trim().is_empty() {
                 return Err("image disk needs a path".into());
             }
         }
+        self.pool.validate_attachments(&draft)?;
         if self.vm_state(&draft.id).is_running() {
             return Err("stop the VM before changing its config".into());
         }
-        let old = self.pool.read_meta(&draft.id).ok();
-        // remember which disks are (or were) shared-source disks: their maps are materialized /
-        // live elsewhere, so size diffs must not trigger resize/repack on our own map
-        let was_source: Vec<bool> = draft.disks.iter().map(|d| !d.source.trim().is_empty()).collect();
-        let old_source: Vec<bool> = old
-            .as_ref()
-            .map(|o| o.disks.iter().map(|d| !d.source.trim().is_empty()).collect())
-            .unwrap_or_default();
-        self.pool.materialize_clones(&mut draft)?;
+        // pool disk sizes are owned by the pool disk meta; mirror them for display
+        self.pool.sync_attach_sizes(&mut draft);
         self.pool.save_meta(&draft)?;
-        // disk layout changes: resize existing own disks (grown = extend map / shrink = repack)
-        if let Some(old) = old.as_ref() {
-            for (i, d) in draft.disks.iter().enumerate() {
-                if d.kind != DiskKind::Pool {
-                    continue;
-                }
-                if was_source.get(i).copied().unwrap_or(false) || old_source.get(i).copied().unwrap_or(false) {
-                    continue;
-                }
-                let new_b = d.size_mb * 1024 * 1024;
-                match old.disks.get(i) {
-                    Some(od) if od.kind == DiskKind::Pool => {
-                        let old_b = od.size_mb * 1024 * 1024;
-                        if old_b != new_b {
-                            if new_b > old_b {
-                                if let Err(e) = self.pool.resize_disk(&draft.id, i, new_b) {
-                                    self.set_error(format!("grow disk{i}: {e}"));
-                                }
-                            } else {
-                                // shrink = full repack in a worker thread
-                                let pool = self.pool.clone();
-                                let tx = self.tx.clone();
-                                let vmid = draft.id.clone();
-                                thread::spawn(move || {
-                                    let res = pool
-                                        .resize_disk(&vmid, i, new_b)
-                                        .map(|o| match o {
-                                            ResizeOutcome::Grown { to, .. } => format!("resized to {}", fmt_bytes(to)),
-                                            ResizeOutcome::Repacked { to, objects_written, .. } => {
-                                                format!("shrunk (full repack) to {} ({} objects)", fmt_bytes(to), objects_written)
-                                            }
-                                        });
-                                    let _ = tx.send(Ev::ResizeDone { vmid, res });
-                                });
-                                self.msg(format!("shrinking disk{i}: full repack running..."));
-                            }
-                        }
-                    }
-                    _ => {
-                        // new pool disk appended: fresh empty map
-                        if let Err(e) = self.pool.ensure_map(&draft.id, i, new_b) {
-                            self.set_error(format!("create map for disk{i}: {e}"));
-                        }
-                    }
-                }
-            }
-        }
         self.draft = Some(draft);
         self.draft_dirty = false;
         self.refresh_vms();
@@ -695,16 +654,23 @@ impl App {
                     self.firmware_state = firmware::read_state(&self.paths);
                     self.refresh_preflight();
                 }
-                Ev::ImportDone { vmid, disk, res } => {
+                Ev::ImportDone { disk, res } => {
                     match res {
-                        Ok(m) => {
-                            self.msg(format!("import disk{disk} of {vmid}: {m}"));
-                            if self.selected.as_deref() == Some(vmid.as_str()) {
-                                self.select_vm(&vmid);
+                        Ok((m, resized)) => {
+                            self.msg(format!("import into '{disk}': {m}"));
+                            if resized {
+                                self.msg("pool disk size changed (attachments updated on next save/start)".to_string());
                             }
-                            self.refresh_vms();
                         }
                         Err(e) => self.set_error(format!("import failed: {e}")),
+                    }
+                    self.refresh_vms();
+                    if let Some(sel) = self.selected.clone() {
+                        // refresh attachment size display
+                        if let Some(d) = self.draft.as_mut() {
+                            self.pool.sync_attach_sizes(d);
+                        }
+                        let _ = sel;
                     }
                     self.refresh_stats_async();
                 }
@@ -719,25 +685,28 @@ impl App {
                         Err(e) => self.set_error(e),
                     }
                 }
-                Ev::TrimDone { vmid, disk, res } => {
+                Ev::TrimDone { disk, res } => {
                     self.trim_busy = false;
                     match res {
                         Ok((m, warns)) => {
-                            self.msg(format!("vm {vmid} disk{disk}: {m}"));
+                            self.msg(format!("trim '{disk}': {m}"));
                             for w in warns {
                                 self.msg(format!("  trim warning: {w}"));
                             }
                             self.refresh_stats_async();
-                            self.refresh_vms();
                         }
-                        Err(e) => self.set_error(format!("trim disk{disk} failed: {e}")),
+                        Err(e) => self.set_error(format!("trim '{disk}' failed: {e}")),
                     }
                 }
-                Ev::ResizeDone { vmid, res } => {
+                Ev::ResizeDone { disk, res } => {
                     match res {
-                        Ok(m) => self.msg(format!("vm {vmid}: {m}")),
+                        Ok(m) => {
+                            self.msg(format!("resize '{disk}': {m}"));
+                            self.disk_resize_draft.remove(&disk);
+                        }
                         Err(e) => self.set_error(format!("resize failed: {e}")),
                     }
+                    self.refresh_vms();
                     self.refresh_stats_async();
                 }
             }
@@ -831,7 +800,6 @@ impl App {
                         arch,
                         vcpus: vm::host_cpu_topology().0.clamp(1, 64) as u32,
                         ram_mb: 2048,
-                        disk_gb: 20,
                     });
                 }
                 if ui.button("Refresh").clicked() {
@@ -1358,165 +1326,127 @@ impl App {
                 // disks table: editing sizes only while stopped
                 let mut disk_action: Option<(usize, DiskAction)> = None;
                 let disk_count = self.draft.as_ref().map(|d| d.disks.len()).unwrap_or(0);
-                let cur_id = self.draft.as_ref().map(|d| d.id.clone()).unwrap_or_default();
-                let foreign_opts = other_pool_disks(&self.vms, &cur_id);
+                let pool_disks = self.disks.clone();
                 for i in 0..disk_count {
                     let dcfg = self.draft.as_ref().unwrap().disks[i].clone();
                     ui.horizontal(|ui| match dcfg.kind.clone() {
                         DiskKind::Pool => {
-                            let attached = dcfg.is_attached();
-                            let pending_clone = dcfg.is_pending_clone();
-                            if attached {
-                                ui.label(format!("disk{i} [pool ← {}]", dcfg.source));
-                            } else if !dcfg.cloned_from.is_empty() {
-                                ui.label(format!("disk{i} [pool · clone of {}]", dcfg.cloned_from));
-                            } else {
-                                ui.label(format!("disk{i} [pool]"));
-                            }
-                            // source selector: own disk, or clone/attach another VM's pool disk
-                            let src_text = if dcfg.source.trim().is_empty() { "own disk".to_string() } else { dcfg.source.clone() };
-                            egui::ComboBox::from_id_salt(format!("disk_src_{i}"))
-                                .selected_text(egui::RichText::new(src_text).color(if dcfg.source.trim().is_empty() { ui.visuals().text_color() } else { egui::Color32::from_rgb(140, 190, 255) }))
-                                .width(210.0)
+                            ui.label(format!("disk{i}"));
+                            let cur = pool_disks.iter().find(|p| p.id == dcfg.disk);
+                            let sel_text = match cur {
+                                Some(p) => format!("{} · {} GiB", p.name, (p.size_mb as f64 / 1024.0).round()),
+                                None => "(pick a pool disk)".to_string(),
+                            };
+                            egui::ComboBox::from_id_salt(format!("disk_pick_{i}"))
+                                .selected_text(egui::RichText::new(sel_text).color(if cur.is_some() { ui.visuals().text_color() } else { egui::Color32::from_rgb(240, 200, 120) }))
+                                .width(240.0)
                                 .show_ui(ui, |ui| {
-                                    if ui.selectable_label(dcfg.source.trim().is_empty(), "own disk").clicked() {
-                                        if let Some(d) = self.draft.as_mut() {
-                                            d.disks[i].source.clear();
-                                            d.disks[i].mode.clear();
-                                        }
+                                    if pool_disks.is_empty() {
+                                        ui.label("no pool disks yet — create one in the Pool tab");
                                     }
-                                    for (val, label) in &foreign_opts {
-                                        let sel = dcfg.source == *val;
-                                        if ui.selectable_label(sel, label).clicked() {
+                                    for p in &pool_disks {
+                                        let used_elsewhere = dcfg.disk != p.id
+                                            && self.draft.as_ref().map(|d| d.disks.iter().any(|x| x.kind == DiskKind::Pool && x.disk == p.id)).unwrap_or(false);
+                                        let lbl = format!("{} · {} GiB{}", p.name, (p.size_mb as f64 / 1024.0).round(), if p.cloned_from.is_empty() { String::new() } else { format!(" · clone of {}", p.cloned_from) });
+                                        if ui.add_enabled(!used_elsewhere, egui::Button::selectable(dcfg.disk == p.id, lbl)).clicked() {
                                             if let Some(d) = self.draft.as_mut() {
-                                                d.disks[i].source = val.clone();
-                                                if d.disks[i].mode.trim().is_empty() {
-                                                    d.disks[i].mode = "clone".into();
-                                                }
+                                                d.disks[i].disk = p.id.clone();
+                                                d.disks[i].size_mb = p.size_mb;
                                             }
                                         }
                                     }
                                 });
-                            // access mode for a foreign source
-                            if !dcfg.source.trim().is_empty() {
-                                let mode_txt = match dcfg.mode.trim() {
-                                    "rw" => "attach rw (exclusive)",
-                                    "ro" => "attach ro (shared)",
-                                    _ => "clone (copy map on save)",
-                                };
-                                egui::ComboBox::from_id_salt(format!("disk_mode_{i}"))
-                                    .selected_text(mode_txt)
-                                    .width(190.0)
-                                    .show_ui(ui, |ui| {
-                                        if let Some(d) = self.draft.as_mut() {
-                                            ui.selectable_value(&mut d.disks[i].mode, "clone".into(), "clone (copy map on save)");
-                                            ui.selectable_value(&mut d.disks[i].mode, "rw".into(), "attach rw (exclusive)");
-                                            ui.selectable_value(&mut d.disks[i].mode, "ro".into(), "attach ro (shared)");
-                                        }
-                                    });
-                            }
-                            // size (logical, derived from the source for shared disks)
-                            if attached || pending_clone {
-                                ui.label(format!("{:.1} GiB", dcfg.size_mb as f64 / 1024.0));
-                            } else {
-                                let mut gb = dcfg.size_mb as f64 / 1024.0;
-                                let mut gb2 = gb;
-                                if ui.add_enabled(!running, egui::DragValue::new(&mut gb2).speed(0.25).range(0.01..=65536.0).suffix(" GiB")).changed() {
-                                    gb = gb2;
-                                    if let Some(d) = self.draft.as_mut() {
-                                        d.disks[i].size_mb = (gb * 1024.0).round().max(1.0) as u64;
-                                    }
+                            if dcfg.readonly {
+                                ui.label("read-only");
+                            } else if let Some(p) = cur {
+                                let users = self.pool.disk_attached_by(&p.id);
+                                let others = users.iter().filter(|(v, k, _)| !(v.as_str() == vmid.as_str() && *k == i)).count();
+                                if others > 0 {
+                                    ui.colored_label(egui::Color32::from_rgb(240, 200, 120), format!("shared with {} other VM attachment(s)", others));
                                 }
                             }
-                            if ui.add_enabled(!running && !attached && !pending_clone, egui::Button::new("Import image…")).clicked() {
-                                disk_action = Some((i, DiskAction::Import));
+                            let mut ro = dcfg.readonly;
+                            if ui.add_enabled(!running && cur.is_some(), egui::Checkbox::new(&mut ro, "ro")).on_hover_text("Attach read-only: several running VMs may attach this disk at the same time; the guest cannot write it.").changed() {
+                                if let Some(d) = self.draft.as_mut() {
+                                    d.disks[i].readonly = ro;
+                                }
                             }
-                            if ui.add_enabled(!running && !pending_clone, egui::Button::new("Export…")).clicked() {
-                                disk_action = Some((i, DiskAction::Export));
+                            if cur.is_some() && !running && !dcfg.disk.is_empty() {
+                                if ui.button("Import image…").on_hover_text("Replace this pool disk's content from a raw/qcow2 image (offline; changes the disk for every VM attaching it)").clicked() {
+                                    disk_action = Some((i, DiskAction::Import));
+                                }
+                                if ui.button("Export…").on_hover_text("Write this pool disk out to a raw/qcow2 file").clicked() {
+                                    disk_action = Some((i, DiskAction::Export));
+                                }
                             }
                             if i == disk_count - 1 && ui.add_enabled(!running, egui::Button::new("Remove")).clicked() {
                                 disk_action = Some((i, DiskAction::Remove));
                             }
-                            // recompute dirty from draft vs saved (shared-disk edits included)
-                            let _ = attached;
                         }
                         DiskKind::Image => {
-                            ui.label(format!("disk{i} [image]"));
+                            ui.label(format!("disk{i} [image file]"));
                             if let Some(d) = self.draft.as_mut() {
                                 ui.add_enabled(!running, egui::TextEdit::singleline(&mut d.disks[i].path).desired_width(320.0).hint_text("path to raw/qcow2"));
                             }
-                            ui.small(dcfg.path.clone());
                             if i == disk_count - 1 && ui.add_enabled(!running, egui::Button::new("Remove")).clicked() {
                                 disk_action = Some((i, DiskAction::Remove));
                             }
                         }
                     });
                     let dnow = self.draft.as_ref().unwrap().disks[i].clone();
-                    if dnow.source.trim().is_empty() && dcfg.source.trim().is_empty() { /* own disk: size edits set dirty below */ }
-                    if dnow.source != dcfg.source || dnow.mode != dcfg.mode || dnow.size_mb != dcfg.size_mb {
+                    if dnow.disk != dcfg.disk || dnow.readonly != dcfg.readonly || dnow.path != dcfg.path {
                         self.draft_dirty = true;
                     }
-                    if dnow.is_attached() {
+                    if dnow.kind == DiskKind::Pool && dnow.disk.is_empty() {
                         ui.horizontal(|ui| {
                             ui.add_space(8.0);
-                            if dnow.mode.trim() == "ro" {
-                                ui.small(format!("read-only view of {} — several VMs may attach it at once", dnow.source));
-                            } else {
-                                ui.small("attached to that disk directly: only one running VM may have it (write) at a time");
-                            }
+                            ui.colored_label(egui::Color32::from_rgb(240, 200, 120), "no pool disk selected — create one in the Pool tab, then pick it here");
                         });
-                    } else if dnow.is_pending_clone() {
+                    } else if dnow.kind == DiskKind::Pool && dnow.readonly {
                         ui.horizontal(|ui| {
                             ui.add_space(8.0);
-                            ui.small("on Save: copies the source map into this VM (instant, no extra space, then independent)");
+                            ui.small("read-only view: several VMs may attach it at once; writes are rejected");
                         });
                     }
                 }
                 match disk_action {
                     Some((i, DiskAction::Import)) => {
-                        self.io_dialog = Some(IoDialog { vmid: vmid.clone(), disk: i, mode: IoMode::Import, path: String::new(), qcow2: true });
+                        let d = self.draft.as_ref().unwrap().disks[i].clone();
+                        let name = self.disks.iter().find(|p| p.id == d.disk).map(|p| p.name.clone()).unwrap_or_else(|| d.disk.clone());
+                        self.io_dialog = Some(IoDialog { disk_id: d.disk, disk_name: name, mode: IoMode::Import, path: String::new(), qcow2: true });
                     }
                     Some((i, DiskAction::Export)) => {
+                        let d = self.draft.as_ref().unwrap().disks[i].clone();
+                        let name = self.disks.iter().find(|p| p.id == d.disk).map(|p| p.name.clone()).unwrap_or_else(|| d.disk.clone());
                         self.io_dialog = Some(IoDialog {
-                            vmid: vmid.clone(),
-                            disk: i,
+                            disk_id: d.disk,
+                            disk_name: name.clone(),
                             mode: IoMode::Export,
-                            path: format!("{}-disk{i}.raw", draft.name),
+                            path: format!("{name}.raw"),
                             qcow2: true,
                         });
                     }
                     Some((i, DiskAction::Remove)) => {
-                        let vmid_c = vmid.clone();
-                        let users: Vec<String> = self
-                            .vms
-                            .iter()
-                            .filter(|m| m.id != vmid_c)
-                            .flat_map(|m| {
-                                let vc = vmid_c.clone();
-                                m.disks.iter().enumerate().filter_map(move |(k, d)| {
-                                    let (sv, di) = crate::vm::parse_source(&d.source)?;
-                                    if sv == vc && di == i {
-                                        Some(format!("{} disk{k}", m.id))
-                                    } else {
-                                        None
-                                    }
-                                })
-                            })
-                            .collect();
-                        if !users.is_empty() {
-                            self.set_error(format!("disk{i} is referenced by {}; detach it there first", users.join(", ")));
-                        } else if let Some(d) = self.draft.as_mut() {
+                        if let Some(d) = self.draft.as_mut() {
                             d.disks.remove(i);
                             self.draft_dirty = true;
-                            self.msg("disk removed from draft (save to apply)");
+                            self.msg("disk detached from draft (save to apply; the pool disk itself stays)");
                         }
                     }
                     None => {}
                 }
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(!running, egui::Button::new("+ pool disk")).clicked() {
-                        if let Some(d) = self.draft.as_mut() {
-                            d.disks.push(DiskCfg::pool(2048));
+                    let first_free = self.disks.iter().find(|p| self.draft.as_ref().map(|d| !d.disks.iter().any(|x| x.kind == DiskKind::Pool && x.disk == p.id)).unwrap_or(true));
+                    let can_attach = !running && first_free.is_some();
+                    if ui.add_enabled(can_attach, egui::Button::new("+ attach pool disk")).clicked() {
+                        if let Some(p) = first_free {
+                            let pid = p.id.clone();
+                            let sz = p.size_mb;
+                            if let Some(d) = self.draft.as_mut() {
+                                let mut c = DiskCfg::attach(pid);
+                                c.size_mb = sz;
+                                d.disks.push(c);
+                            }
                             self.draft_dirty = true;
                         }
                     }
@@ -1526,7 +1456,11 @@ impl App {
                             self.draft_dirty = true;
                         }
                     }
-                    ui.small("only the last disk can be removed");
+                    if self.disks.is_empty() {
+                        ui.small("no pool disks exist yet — create one in the Pool tab");
+                    } else {
+                        ui.small("only the last disk can be detached");
+                    }
                 });
 
                 ui.separator();
@@ -1741,73 +1675,159 @@ impl App {
             });
         }
         ui.separator();
-        ui.strong("Per-disk maps");
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            let vms = self.vms.clone();
-            for m in &vms {
-                for (i, d) in m.disks.iter().enumerate() {
-                    if d.kind != DiskKind::Pool {
-                        continue;
+        ui.strong("Pool disks");
+        ui.small("Disks are named pool-level objects. Create them here; VMs attach them by id (attach read-only to share a disk between running VMs, read-write attachments are exclusive while running).");
+        ui.horizontal(|ui| {
+            ui.label("New disk");
+            ui.add(egui::TextEdit::singleline(&mut self.new_disk_name).desired_width(160.0).hint_text("name (e.g. alpine-root)"));
+            ui.add(egui::DragValue::new(&mut self.new_disk_gb).speed(0.25).range(0.01..=65536.0).suffix(" GiB"));
+            if ui.button("Create").clicked() {
+                match self.pool.create_disk(&self.new_disk_name, (self.new_disk_gb * 1024.0).round().max(1.0) as u64) {
+                    Ok(d) => {
+                        self.msg(format!("pool disk '{}' created ({} GiB, id {})", d.name, d.size_mb / 1024, d.id));
+                        self.new_disk_name.clear();
+                        self.refresh_vms();
+                        self.refresh_stats_async();
                     }
-                    let (extents, map_size) = match self.pool.load_map(&m.id, i) {
-                        Ok(map) => (map.extents.len(), map.size),
-                        Err(_) => (0, 0),
-                    };
-                    let delta_bytes: u64 = crate::pool::delta::list_segments(&self.pool.vm_dir(&m.id), i)
-                        .iter()
-                        .filter_map(|(_, p)| fs::metadata(p).ok())
-                        .map(|md| md.len())
-                        .sum();
-                    let running = self.vm_state(&m.id).is_running();
-                    ui.horizontal(|ui| {
-                        ui.label(format!("{} ({})", m.name, m.id));
-                        ui.label(format!("disk{i}"));
-                        ui.label(fmt_bytes(map_size));
-                        ui.label(format!("{extents} extents"));
-                        if delta_bytes > 0 {
-                            ui.colored_label(egui::Color32::from_rgb(240, 200, 120), format!("unfolded delta {}", fmt_bytes(delta_bytes)));
-                        }
-                        let can_trim = !running && !self.trim_busy && !self.any_vm_running();
-                        if ui
-                            .add_enabled(can_trim, egui::Button::new("Trim free space"))
-                            .on_hover_text(
-                                "offline host-side TRIM: read the guest filesystem's own free-space bitmap (NTFS / ext2-4 / FAT / exFAT, inside MBR/GPT partitions too), zero those ranges, fold. Run GC afterwards to reclaim.",
-                            )
-                            .clicked()
-                        {
-                            self.trim_busy = true;
-                            let pool = self.pool.clone();
-                            let tx = self.tx.clone();
-                            let vid = m.id.clone();
-                            thread::spawn(move || {
-                                let res = pool.trim_free_space(&vid, i).map(|r| {
-                                    let parts: Vec<String> = r
-                                        .parts
-                                        .iter()
-                                        .map(|(off, fs, fb)| format!("{fs} @{}: {}", fmt_bytes(*off), fmt_bytes(*fb)))
-                                        .collect();
-                                    (
-                                        format!(
-                                            "trimmed {} free space ({} ranges; {}) ; {} extents left — run GC to reclaim objects",
-                                            fmt_bytes(r.free_bytes),
-                                            r.ranges,
-                                            if parts.is_empty() { "no volume".to_string() } else { parts.join(", ") },
-                                            r.extents_after
-                                        ),
-                                        r.warnings,
-                                    )
-                                });
-                                let _ = tx.send(Ev::TrimDone { vmid: vid, disk: i, res });
-                            });
-                            self.msg(format!("trimming free space on {} disk{i}...", m.name));
-                        }
-                        if self.trim_busy {
-                            ui.spinner();
-                        }
-                    });
+                    Err(e) => self.set_error(e),
                 }
             }
         });
+        if self.disks.is_empty() {
+            ui.small("no pool disks yet — create one above, then attach it in the VM editor");
+        }
+        let disks = self.disks.clone();
+        let any_running = self.any_vm_running();
+        egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+            for pd in &disks {
+                let users = self.pool.disk_attached_by(&pd.id);
+                let (extents, map_size) = match self.pool.load_disk_map(&pd.id) {
+                    Ok(m) => (m.extents.len(), m.size),
+                    Err(_) => (0, 0),
+                };
+                let delta_bytes: u64 = self.pool.disk_deltas(&pd.id).iter().filter_map(|(_, p)| fs::metadata(p).ok()).map(|md| md.len()).sum();
+                let busy = users.iter().any(|(v, _, _)| self.vm_state(v).is_running());
+                ui.horizontal(|ui| {
+                    ui.strong(pd.name.clone());
+                    ui.label(format!("({})", pd.id));
+                    if !pd.cloned_from.is_empty() {
+                        ui.small(format!("clone of {}", pd.cloned_from));
+                    }
+                    ui.label(fmt_bytes(map_size));
+                    ui.label(format!("{extents} extents"));
+                    if delta_bytes > 0 {
+                        ui.colored_label(egui::Color32::from_rgb(240, 200, 120), format!("unfolded delta {}", fmt_bytes(delta_bytes)));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    if users.is_empty() {
+                        ui.small("unattached");
+                    } else {
+                        let list: Vec<String> = users
+                            .iter()
+                            .map(|(v, i, ro)| {
+                                let nm = self.vms.iter().find(|m| &m.id == v).map(|m| m.name.clone()).unwrap_or_else(|| v.clone());
+                                format!("{nm}:disk{i}{}", if *ro { " (ro)" } else { "" })
+                            })
+                            .collect();
+                        ui.small(format!("attached to {}", list.join(", ")));
+                    }
+                    if ui.add_enabled(!any_running, egui::Button::new("Clone…")).clicked() {
+                        self.disk_clone = Some((pd.id.clone(), format!("{}-clone", pd.name)));
+                    }
+                    if ui.add_enabled(!any_running, egui::Button::new("Rename…")).clicked() {
+                        self.disk_rename = Some((pd.id.clone(), pd.name.clone()));
+                    }
+                    if ui.add_enabled(!any_running && !busy, egui::Button::new("Import…")).clicked() {
+                        self.io_dialog = Some(IoDialog { disk_id: pd.id.clone(), disk_name: pd.name.clone(), mode: IoMode::Import, path: String::new(), qcow2: true });
+                    }
+                    if ui.add_enabled(!any_running && !busy, egui::Button::new("Export…")).clicked() {
+                        self.io_dialog = Some(IoDialog { disk_id: pd.id.clone(), disk_name: pd.name.clone(), mode: IoMode::Export, path: format!("{}.raw", pd.name), qcow2: true });
+                    }
+                    let can_trim = !any_running && !self.trim_busy && !busy;
+                    if ui
+                        .add_enabled(can_trim, egui::Button::new("Trim free space"))
+                        .on_hover_text("offline host-side TRIM: read the guest filesystem's own free-space bitmap (NTFS / ext2-4 / FAT / exFAT, inside MBR/GPT), zero those ranges, fold. Run GC afterwards.")
+                        .clicked()
+                    {
+                        self.trim_busy = true;
+                        let pool = self.pool.clone();
+                        let tx = self.tx.clone();
+                        let did = pd.id.clone();
+                        let nm = pd.name.clone();
+                        thread::spawn(move || {
+                            let res = pool.trim_disk_id(&did).map(|r| {
+                                let parts: Vec<String> = r
+                                    .parts
+                                    .iter()
+                                    .map(|(off, fs, fb)| format!("{fs} @{}: {}", fmt_bytes(*off), fmt_bytes(*fb)))
+                                    .collect();
+                                (
+                                    format!(
+                                        "trimmed {} free space ({} ranges; {}); {} extents left — run GC to reclaim objects",
+                                        fmt_bytes(r.free_bytes),
+                                        r.ranges,
+                                        if parts.is_empty() { "no volume".to_string() } else { parts.join(", ") },
+                                        r.extents_after
+                                    ),
+                                    r.warnings,
+                                )
+                            });
+                            let _ = tx.send(Ev::TrimDone { disk: nm, res });
+                        });
+                        self.msg(format!("trimming free space on '{}'...", pd.name));
+                    }
+                    if self.trim_busy {
+                        ui.spinner();
+                    }
+                    if ui.add_enabled(!any_running && users.is_empty(), egui::Button::new("Delete")).on_hover_text("Detach the disk from every VM first").clicked() {
+                        self.disk_delete = Some(pd.id.clone());
+                    }
+                });
+                // resize row
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    let cur_gb = pd.size_mb as f64 / 1024.0;
+                    let mut gb = *self.disk_resize_draft.get(&pd.id).unwrap_or(&cur_gb);
+                    ui.label("size");
+                    let changed = ui.add_enabled(!any_running && !busy, egui::DragValue::new(&mut gb).speed(0.25).range(0.01..=65536.0).suffix(" GiB")).changed();
+                    if changed {
+                        self.disk_resize_draft.insert(pd.id.clone(), gb);
+                    }
+                    let dirty = (gb - cur_gb).abs() > 0.004;
+                    if dirty {
+                        if ui.add_enabled(!any_running && !busy, egui::Button::new("Apply resize")).on_hover_text("Grow = extend map instantly; shrink = full repack (may take a while)").clicked() {
+                            let pool = self.pool.clone();
+                            let tx = self.tx.clone();
+                            let did = pd.id.clone();
+                            let nm = pd.name.clone();
+                            let bytes = (gb * 1024.0 * 1024.0).round().max(4096.0) as u64;
+                            if bytes > map_size {
+                                self.msg(format!("growing '{}'...", pd.name));
+                            } else {
+                                self.msg(format!("shrinking '{}': full repack running...", pd.name));
+                            }
+                            self.disk_resize_draft.remove(&pd.id);
+                            thread::spawn(move || {
+                                let res = pool.resize_disk_id(&did, bytes).map(|o| match o {
+                                    ResizeOutcome::Grown { to, .. } => format!("resized to {}", fmt_bytes(to)),
+                                    ResizeOutcome::Repacked { to, objects_written, .. } => {
+                                        format!("shrunk (full repack) to {} ({} objects)", fmt_bytes(to), objects_written)
+                                    }
+                                });
+                                let _ = tx.send(Ev::ResizeDone { disk: nm, res });
+                            });
+                        }
+                        if ui.button("Reset").clicked() {
+                            self.disk_resize_draft.remove(&pd.id);
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+            }
+        });
+        ui.separator();
     }
 
     // ---------- UI: Build tab ----------
@@ -1946,26 +1966,6 @@ fn nic_model_label(s: &str) -> &'static str {
         "rtl8139" => "rtl8139 (legacy)",
         _ => "virtio-net",
     }
-}
-
-/// Pool disks of other VMs offered as clone/attach sources: (source spec, label).
-fn other_pool_disks(vms: &[VmMeta], self_id: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for m in vms {
-        if m.id == self_id {
-            continue;
-        }
-        for (i, d) in m.disks.iter().enumerate() {
-            if d.kind != DiskKind::Pool || d.is_attached() {
-                continue;
-            }
-            out.push((
-                format!("{}:{i}", m.id),
-                format!("{}:{i} · {} · {} GiB", m.id, m.name, (d.size_mb as f64 / 1024.0).round()),
-            ));
-        }
-    }
-    out
 }
 
 fn input_label(i: &str) -> &'static str {
@@ -2126,10 +2126,8 @@ impl App {
                     ui.label("RAM (MiB)");
                     ui.add(egui::DragValue::new(&mut form.ram_mb).range(64..=1 << 20));
                     ui.end_row();
-                    ui.label("Disk (GiB, pool)");
-                    ui.add(egui::DragValue::new(&mut form.disk_gb).range(1..=65536));
-                    ui.end_row();
                 });
+                ui.small("New VMs start without disks: create named disks in the Pool tab, then attach them in the VM editor.");
                 if installed_arches_empty(&self.paths) {
                     ui.colored_label(egui::Color32::from_rgb(240, 200, 120), "no QEMU built yet — build one in the QEMU Build tab");
                 }
@@ -2150,7 +2148,7 @@ impl App {
                 let mut m = VmMeta::new_default(id.clone(), form.name.trim().to_string(), form.arch.clone());
                 m.vcpus = form.vcpus;
                 m.ram_mb = form.ram_mb;
-                m.disks = vec![DiskCfg::pool(form.disk_gb * 1024)];
+                // no disks by default: attach named pool disks in the editor
                 match self.pool.create_vm(&m) {
                     Ok(()) => {
                         self.refresh_vms();
@@ -2251,8 +2249,8 @@ impl App {
         // --- Import / export dialog ---
         if let Some(dlg) = self.io_dialog.as_mut() {
             let title = match dlg.mode {
-                IoMode::Import => format!("Import image into disk{}", dlg.disk),
-                IoMode::Export => format!("Export disk{}", dlg.disk),
+                IoMode::Import => format!("Import image into '{}'", dlg.disk_name),
+                IoMode::Export => format!("Export '{}'", dlg.disk_name),
             };
             let mut go = false;
             let mut cancel = false;
@@ -2264,7 +2262,7 @@ impl App {
                 if dlg.mode == IoMode::Export {
                     ui.checkbox(&mut dlg.qcow2, "qcow2 output (unchecked = raw)");
                 } else {
-                    ui.small("raw or qcow2 (auto-detected); replaces disk content");
+                    ui.small("raw or qcow2 (auto-detected); replaces disk content for every VM attaching it");
                 }
                 ui.horizontal(|ui| {
                     if ui.button(if dlg.mode == IoMode::Import { "Import" } else { "Export" }).clicked() {
@@ -2286,21 +2284,21 @@ impl App {
                     let raw_path = run::resolve_vm_path(&self.paths, d.path.trim());
                     match d.mode {
                         IoMode::Import => {
-                            let vmid = d.vmid.clone();
-                            let disk = d.disk;
+                            let id = d.disk_id.clone();
+                            let name = d.disk_name.clone();
                             self.msg(format!("importing {} ...", raw_path.display()));
                             thread::spawn(move || {
                                 let res = pool
-                                    .import_disk(&vmid, disk, &raw_path, &qimg)
-                                    .map(|r| format!("imported {} ({} chunks)", fmt_bytes(r.size), r.chunks));
-                                let _ = tx.send(Ev::ImportDone { vmid, disk, res });
+                                    .import_disk_id(&id, &raw_path, &qimg)
+                                    .map(|r| (format!("imported {} ({} chunks)", fmt_bytes(r.size), r.chunks), r.disk_size_changed));
+                                let _ = tx.send(Ev::ImportDone { disk: name, res });
                             });
                         }
                         IoMode::Export => {
                             self.msg("export running...");
                             thread::spawn(move || {
                                 let res = pool
-                                    .export_disk(&d.vmid, d.disk, &raw_path, d.qcow2, &qimg)
+                                    .export_disk_id(&d.disk_id, &raw_path, d.qcow2, &qimg)
                                     .map(|size| {
                                         let p = raw_path.display().to_string();
                                         format!("exported {p} ({})", fmt_bytes(size))
@@ -2313,6 +2311,99 @@ impl App {
             } else if cancel {
                 self.io_dialog = None;
             }
+        }
+
+        // --- Pool disk dialogs: clone / rename / delete ---
+        if let Some((src_id, mut name)) = self.disk_clone.clone() {
+            let mut open = true;
+            let mut go = false;
+            let mut cancel = false;
+            egui::Window::new("Clone pool disk").collapsible(false).resizable(false).show(ctx, |ui| {
+                ui.label(format!("Create a new pool disk as an instant copy-on-write clone of '{src_id}'"));
+                ui.horizontal(|ui| {
+                    ui.label("New name");
+                    ui.text_edit_singleline(&mut name);
+                });
+                ui.small("The map is copied; chunks/segments are shared until one side changes. Independent afterwards.");
+                ui.horizontal(|ui| {
+                    if ui.button("Clone").clicked() {
+                        go = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+            if go {
+                match self.pool.clone_disk(&src_id, &name) {
+                    Ok(d) => {
+                        self.msg(format!("cloned to '{}' ({} GiB, id {})", d.name, d.size_mb / 1024, d.id));
+                        self.refresh_vms();
+                        self.refresh_stats_async();
+                    }
+                    Err(e) => self.set_error(e),
+                }
+                self.disk_clone = None;
+            } else if cancel || !open {
+                self.disk_clone = None;
+            } else {
+                self.disk_clone = Some((src_id, name));
+            }
+            let _ = &mut open;
+        }
+        if let Some((id, mut name)) = self.disk_rename.clone() {
+            let mut go = false;
+            let mut cancel = false;
+            egui::Window::new("Rename pool disk").collapsible(false).resizable(false).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Name");
+                    ui.text_edit_singleline(&mut name);
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Rename").clicked() {
+                        go = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+            if go {
+                match self.pool.rename_disk(&id, &name) {
+                    Ok(()) => {
+                        self.msg(format!("renamed to '{name}'"));
+                        self.refresh_vms();
+                    }
+                    Err(e) => self.set_error(e),
+                }
+                self.disk_rename = None;
+            } else if cancel {
+                self.disk_rename = None;
+            } else {
+                self.disk_rename = Some((id, name));
+            }
+        }
+        if let Some(id) = self.disk_delete.clone() {
+            let nm = self.disks.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_else(|| id.clone());
+            egui::Window::new("Delete pool disk").collapsible(false).resizable(false).show(ctx, |ui| {
+                ui.label(format!("Delete pool disk '{nm}' ({id})? Its chunks become unreferenced and are reclaimed by GC."));
+                ui.horizontal(|ui| {
+                    if ui.button("Delete").clicked() {
+                        match self.pool.delete_disk(&id) {
+                            Ok(()) => {
+                                self.msg(format!("pool disk '{nm}' deleted (run GC to reclaim space)"));
+                                self.refresh_vms();
+                                self.refresh_stats_async();
+                            }
+                            Err(e) => self.set_error(e),
+                        }
+                        self.disk_delete = None;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.disk_delete = None;
+                    }
+                });
+            });
         }
 
         // --- USB device picker ---

@@ -15,25 +15,28 @@ pub enum DiskKind {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct DiskCfg {
     pub kind: DiskKind,
-    /// Logical size for pool disks (MiB).
+    /// Pool disk id (kind = Pool): references a named disk in `pool/disks/<id>`.
+    #[serde(default)]
+    pub disk: String,
+    /// Logical size (MiB); for pool disks this mirrors the pool disk meta (display only).
     #[serde(default)]
     pub size_mb: u64,
     /// Path for image disks (absolute or relative to data dir).
     #[serde(default)]
     pub path: String,
-    /// Shared-disk source: "" = own disk; `vmid:diskidx` = use / clone another VM's pool disk.
+    /// Attach read-only (shared read-only view; several VMs may attach the same disk).
     #[serde(default)]
+    pub readonly: bool,
+    /// Legacy fields from the old per-VM disk / source-ref layout (migrated on pool open).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source: String,
-    /// How `source` is used: `clone` (copy the map now, then independent) | `rw` (attach the
-    /// source map read-write, exclusive while running) | `ro` (attach read-only, shareable).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub mode: String,
-    /// Provenance label of a materialized clone (`vmid:diskidx`), informational only.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cloned_from: String,
 }
 
-/// Parse a shared-disk source spec `vmid:diskidx`.
+/// Parse a legacy source spec `vmid:diskidx` (migration only).
 pub fn parse_source(s: &str) -> Option<(String, usize)> {
     let s = s.trim();
     if s.is_empty() {
@@ -48,65 +51,32 @@ pub fn parse_source(s: &str) -> Option<(String, usize)> {
     Some((v.to_string(), idx))
 }
 
-/// A pool disk resolved to the VM + disk index that owns its map file, with access mode.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ResolvedDisk {
-    pub owner_vmid: String,
-    pub owner_disk: usize,
-    pub readonly: bool,
-}
-
-/// Follow `source` links (attach-rw / attach-ro) to the VM that owns the map file.
-/// `load` reads a VM meta by id. A `mode = "clone"` entry must have been materialized first.
-pub fn resolve_disk_ref<F: Fn(&str) -> Option<VmMeta>>(meta: &VmMeta, disk: usize, load: &F) -> Result<ResolvedDisk, String> {
-    let mut cur_meta = meta.clone();
-    let mut cur = disk;
-    let mut ro = false;
-    for _ in 0..8 {
-        let d = cur_meta.disks.get(cur).ok_or_else(|| format!("VM {} has no disk{cur}", cur_meta.id))?;
-        if d.kind != DiskKind::Pool {
-            return Err(format!("disk{cur} of VM {} is not a pool disk", cur_meta.id));
-        }
-        let src = d.source.trim();
-        let mode = d.mode.trim();
-        match parse_source(src) {
-            Some((vid, idx)) if mode != "clone" => {
-                if mode != "rw" && mode != "ro" {
-                    return Err(format!("disk{cur} of VM {}: unknown source mode '{mode}' (clone|rw|ro)", cur_meta.id));
-                }
-                if mode == "ro" {
-                    ro = true;
-                }
-                let next = load(&vid).ok_or_else(|| format!("shared disk source {vid}:{idx} (from VM {}) not found", cur_meta.id))?;
-                if next.id == cur_meta.id && idx == cur {
-                    return Err(format!("disk{cur} of VM {} references itself", cur_meta.id));
-                }
-                cur_meta = next;
-                cur = idx;
-            }
-            Some(_) => return Err(format!("disk{cur} of VM {}: unmaterialized clone source '{src}'", cur_meta.id)),
-            None => {
-                return Ok(ResolvedDisk { owner_vmid: cur_meta.id, owner_disk: cur, readonly: ro });
-            }
-        }
-    }
-    Err("disk source chain too deep (cycle?)".into())
-}
-
 impl DiskCfg {
-    pub fn pool(size_mb: u64) -> DiskCfg {
-        DiskCfg { kind: DiskKind::Pool, size_mb, path: String::new(), source: String::new(), mode: String::new(), cloned_from: String::new() }
+    /// Attach a named pool disk.
+    pub fn attach(disk: impl Into<String>) -> DiskCfg {
+        DiskCfg {
+            kind: DiskKind::Pool,
+            disk: disk.into(),
+            size_mb: 0,
+            path: String::new(),
+            readonly: false,
+            source: String::new(),
+            mode: String::new(),
+            cloned_from: String::new(),
+        }
     }
+    /// Attach a raw/qcow2 image file directly (not pooled).
     pub fn image(path: impl Into<String>) -> DiskCfg {
-        DiskCfg { kind: DiskKind::Image, size_mb: 0, path: path.into(), source: String::new(), mode: String::new(), cloned_from: String::new() }
-    }
-    /// True when this disk borrows another VM's map (attach-rw / attach-ro; not clones).
-    pub fn is_attached(&self) -> bool {
-        self.kind == DiskKind::Pool && parse_source(&self.source).is_some() && self.mode.trim() != "clone"
-    }
-    /// True when this disk is a not-yet-materialized clone request.
-    pub fn is_pending_clone(&self) -> bool {
-        self.kind == DiskKind::Pool && parse_source(&self.source).is_some() && self.mode.trim() == "clone"
+        DiskCfg {
+            kind: DiskKind::Image,
+            disk: String::new(),
+            size_mb: 0,
+            path: path.into(),
+            readonly: false,
+            source: String::new(),
+            mode: String::new(),
+            cloned_from: String::new(),
+        }
     }
 }
 
@@ -252,7 +222,7 @@ impl VmMeta {
             gpu: default_gpu(),
             display: default_display(),
             window_scale: default_window_scale(),
-            disks: vec![DiskCfg::pool(20480)],
+            disks: Vec::new(),
             cdrom: None,
             boot_cdrom_first: false,
             hostfwd: Vec::new(),
@@ -517,7 +487,7 @@ mod tests {
         assert_eq!(m.vcpus as usize, host_cpu_topology().0.clamp(1, 64));
         assert!(m.pin_vcpus);
         assert_eq!(m.ram_mb, 2048);
-        assert_eq!(m.disks, vec![DiskCfg::pool(20480)]);
+        assert!(m.disks.is_empty(), "new VMs start without disks (attach pool disks explicitly)");
         assert!(!m.audio);
         assert!(!m.serial);
         assert_eq!(m.firmware, "auto");

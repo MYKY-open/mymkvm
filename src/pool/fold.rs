@@ -40,12 +40,17 @@ pub enum ResizeOutcome {
 const REPACK_BUF: usize = 1 << 20;
 
 impl Pool {
-    /// Fold every pool disk of a VM. Idempotent; no-op when no deltas exist.
+    /// Fold every pool disk attached to a VM (deduplicated). Idempotent; no-op without deltas.
     pub fn fold_vm(&self, vmid: &str) -> Result<FoldReport, String> {
         let meta = self.read_meta(vmid)?;
         let mut rep = FoldReport::default();
+        let mut seen = std::collections::HashSet::new();
         for d in Pool::pool_disks(&meta) {
-            if let Some(r) = self.fold_disk(vmid, d)? {
+            let id = self.vm_disk_id(&meta, d)?;
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            if let Some(r) = self.fold_disk_id(&id)? {
                 rep.new_objects += r.new_objects;
                 rep.bytes_rechunked += r.bytes_rechunked;
                 rep.torn_bytes += r.torn_bytes;
@@ -55,25 +60,45 @@ impl Pool {
         Ok(rep)
     }
 
-    /// Fold one disk's delta segments into its map, then delete the segments.
+    /// Fold every pool disk in the pool (GC / offline maintenance).
+    pub fn fold_all_disks(&self) -> Result<FoldReport, String> {
+        let mut rep = FoldReport::default();
+        for pd in self.list_disks() {
+            if let Some(r) = self.fold_disk_id(&pd.id)? {
+                rep.new_objects += r.new_objects;
+                rep.bytes_rechunked += r.bytes_rechunked;
+                rep.torn_bytes += r.torn_bytes;
+                rep.disks.push(r);
+            }
+        }
+        Ok(rep)
+    }
+
+    /// Fold the pool disk attached at (vmid, disk).
+    pub fn fold_disk(&self, vmid: &str, disk: usize) -> Result<Option<DiskFoldReport>, String> {
+        let meta = self.read_meta(vmid)?;
+        let id = self.vm_disk_id(&meta, disk)?;
+        self.fold_disk_id(&id)
+    }
+
+    /// Fold one pool disk's delta segments into its map, then delete the segments.
     /// Chunked mode re-chunks+compresses into objects; flat mode commits the delta records
     /// in place as segment files (no data rewrite, ~0 write amplification).
-    pub fn fold_disk(&self, vmid: &str, disk: usize) -> Result<Option<DiskFoldReport>, String> {
+    pub fn fold_disk_id(&self, id: &str) -> Result<Option<DiskFoldReport>, String> {
         if self.is_flat() {
-            self.fold_disk_flat(vmid, disk)
+            self.fold_disk_flat(id)
         } else {
-            self.fold_disk_chunked(vmid, disk)
+            self.fold_disk_chunked(id)
         }
     }
 
-    fn fold_disk_chunked(&self, vmid: &str, disk: usize) -> Result<Option<DiskFoldReport>, String> {
-        let dir = self.vm_dir(vmid);
-        let segs: Vec<_> = delta::list_segments(&dir, disk).into_iter().map(|(_, p)| p).collect();
+    fn fold_disk_chunked(&self, id: &str) -> Result<Option<DiskFoldReport>, String> {
+        let dir = self.disk_dir(id);
+        let segs: Vec<_> = delta::list_segments(&dir, 0).into_iter().map(|(_, p)| p).collect();
         if segs.is_empty() {
             return Ok(None);
         }
-        let meta = self.read_meta(vmid)?;
-        let map = self.load_map_for(&meta, disk)?;
+        let map = self.load_disk_map(id)?;
         let (mut overlay, applied, torn) = delta::replay_files(&segs).map_err(|e| format!("replay deltas: {e}"))?;
         // clip records to disk bounds (defensive; NBD writes are bounds-checked)
         let size = map.size;
@@ -92,7 +117,7 @@ impl Pool {
 
         let mut new_map = map.clone();
         let cdc = self.manifest.cdc;
-        let mut rep = DiskFoldReport { disk, records: applied, torn_bytes: torn, regions: regions.len(), ..Default::default() };
+        let mut rep = DiskFoldReport { disk: 0, records: applied, torn_bytes: torn, regions: regions.len(), ..Default::default() };
 
         for &(a, b) in &regions {
             new_map.remove_range(a, b)?;
@@ -107,9 +132,9 @@ impl Pool {
         new_map.validate().map_err(|e| format!("folded map invalid: {e}"))?;
         // all new objects must be durable before the map that references them is committed
         self.objects.flush().map_err(|e| format!("flush objects: {e}"))?;
-        self.save_map_for(&meta, disk, &new_map)?;
+        self.save_disk_map(id, &new_map)?;
         // committed: drop segments
-        for (_, p) in delta::list_segments(&dir, disk) {
+        for (_, p) in delta::list_segments(&dir, 0) {
             let _ = std::fs::remove_file(&p);
         }
         let _ = fsutil::sync_dir(&dir);
@@ -118,15 +143,14 @@ impl Pool {
 
     /// Flat-mode fold: hardlink each delta log into the segment store (zero data copy),
     /// rebuild the map with extents pointing at the records, commit atomically, unlink deltas.
-    fn fold_disk_flat(&self, vmid: &str, disk: usize) -> Result<Option<DiskFoldReport>, String> {
-        let dir = self.vm_dir(vmid);
-        let seg_files = delta::list_segments(&dir, disk);
+    fn fold_disk_flat(&self, id: &str) -> Result<Option<DiskFoldReport>, String> {
+        let dir = self.disk_dir(id);
+        let seg_files = delta::list_segments(&dir, 0);
         if seg_files.is_empty() {
             return Ok(None);
         }
         let seg_paths: Vec<std::path::PathBuf> = seg_files.iter().map(|(_, p)| p.clone()).collect();
-        let meta = self.read_meta(vmid)?;
-        let map = self.load_map_for(&meta, disk)?;
+        let map = self.load_disk_map(id)?;
         let (mut overlay, applied, torn) = delta::replay_files(&seg_paths).map_err(|e| format!("replay deltas: {e}"))?;
         // clip records to disk bounds (defensive; NBD writes are bounds-checked)
         let size = map.size;
@@ -180,14 +204,14 @@ impl Pool {
         }
         new_map.validate().map_err(|e| format!("folded map invalid: {e}"))?;
         // segment data is durable (fsynced above) -> commit map atomically
-        self.save_map_for(&meta, disk, &new_map)?;
+        self.save_disk_map(id, &new_map)?;
         // committed: drop the delta names (segment hardlinks keep the data)
         for (_, p) in &seg_files {
             let _ = std::fs::remove_file(p);
         }
         let _ = fsutil::sync_dir(&dir);
         Ok(Some(DiskFoldReport {
-            disk,
+            disk: 0,
             records: applied,
             torn_bytes: torn,
             new_extents: new_map.extents.len(),
@@ -306,42 +330,61 @@ impl Pool {
 
     /// Grow or shrink a pool disk of a stopped VM.
     /// Grow = instant map extension. Shrink = full repack (v1 contract).
+    /// Resize the pool disk attached at (vmid, disk) (adapter for tests/legacy callers).
     pub fn resize_disk(&self, vmid: &str, disk: usize, new_size: u64) -> Result<ResizeOutcome, String> {
-        if self.is_flat() {
-            return self.resize_disk_flat(vmid, disk, new_size);
-        }
-        self.fold_disk(vmid, disk)?;
-        let map = self.load_map(vmid, disk)?;
-        let old = map.size;
-        if new_size == old {
-            return Ok(ResizeOutcome::Grown { from: old, to: new_size });
-        }
-        if new_size == 0 {
-            return Err("disk size must be > 0".into());
-        }
-        if new_size > old {
-            let mut m = map;
-            m.size = new_size;
-            m.validate()?;
-            self.save_map(vmid, disk, &m)?;
-            return Ok(ResizeOutcome::Grown { from: old, to: new_size });
-        }
-        // shrink: full repack of [0, new_size)
-        let cdc = self.manifest.cdc;
-        let exts = self.encode_range(&map, None, cdc, 0, new_size)?;
-        let mut nm = DiskMap::new(new_size);
-        for e in &exts {
-            nm.insert_sorted(*e);
-        }
-        nm.validate()?;
-        self.objects.flush().map_err(|e| format!("flush objects: {e}"))?;
-        self.save_map(vmid, disk, &nm)?;
-        Ok(ResizeOutcome::Repacked { from: old, to: new_size, objects_written: exts.len() })
+        let meta = self.read_meta(vmid)?;
+        let id = self.vm_disk_id(&meta, disk)?;
+        self.resize_disk_id(&id, new_size)
     }
 
-    fn resize_disk_flat(&self, vmid: &str, disk: usize, new_size: u64) -> Result<ResizeOutcome, String> {
-        self.fold_disk(vmid, disk)?;
-        let map = self.load_map(vmid, disk)?;
+    /// Resize a pool disk: grow = extend map, shrink = full repack (chunked) / repack (flat).
+    /// Updates the pool disk meta (`size_mb`).
+    pub fn resize_disk_id(&self, id: &str, new_size: u64) -> Result<ResizeOutcome, String> {
+        let out = if self.is_flat() {
+            self.resize_disk_flat(id, new_size)?
+        } else {
+            self.fold_disk_id(id)?;
+            let map = self.load_disk_map(id)?;
+            let old = map.size;
+            if new_size == old {
+                return Ok(ResizeOutcome::Grown { from: old, to: new_size });
+            }
+            if new_size == 0 {
+                return Err("disk size must be > 0".into());
+            }
+            if new_size > old {
+                let mut m = map;
+                m.size = new_size;
+                m.validate()?;
+                self.save_disk_map(id, &m)?;
+                ResizeOutcome::Grown { from: old, to: new_size }
+            } else {
+                // shrink: full repack of [0, new_size)
+                let cdc = self.manifest.cdc;
+                let exts = self.encode_range(&map, None, cdc, 0, new_size)?;
+                let mut nm = DiskMap::new(new_size);
+                for e in &exts {
+                    nm.insert_sorted(*e);
+                }
+                nm.validate()?;
+                self.objects.flush().map_err(|e| format!("flush objects: {e}"))?;
+                self.save_disk_map(id, &nm)?;
+                ResizeOutcome::Repacked { from: old, to: new_size, objects_written: exts.len() }
+            }
+        };
+        let to = match &out {
+            ResizeOutcome::Grown { to, .. } | ResizeOutcome::Repacked { to, .. } => *to,
+        };
+        if let Ok(mut pd) = self.read_disk(id) {
+            pd.size_mb = to.div_ceil(1024 * 1024);
+            let _ = self.save_disk(&pd);
+        }
+        Ok(out)
+    }
+
+    fn resize_disk_flat(&self, id: &str, new_size: u64) -> Result<ResizeOutcome, String> {
+        self.fold_disk_id(id)?;
+        let map = self.load_disk_map(id)?;
         let old = map.size;
         if new_size == 0 {
             return Err("disk size must be > 0".into());
@@ -353,17 +396,17 @@ impl Pool {
             let mut m = map;
             m.size = new_size;
             m.validate()?;
-            self.save_map(vmid, disk, &m)?;
+            self.save_disk_map(id, &m)?;
             return Ok(ResizeOutcome::Grown { from: old, to: new_size });
         }
-        let n = self.repack_flat_to(vmid, disk, new_size)?;
+        let n = self.repack_flat_to(id, new_size)?;
         Ok(ResizeOutcome::Repacked { from: old, to: new_size, objects_written: n })
     }
 
     /// Flat repack: copy live records into a fresh segment file (verbatim bytes) and rebuild
     /// the map for [0, new_size). Old segments become garbage for compaction/GC.
-    fn repack_flat_to(&self, vmid: &str, disk: usize, new_size: u64) -> Result<usize, String> {
-        let map = self.load_map(vmid, disk)?;
+    fn repack_flat_to(&self, id: &str, new_size: u64) -> Result<usize, String> {
+        let map = self.load_disk_map(id)?;
         let target = new_size.min(map.size);
         let mut nm = DiskMap::new(if new_size < map.size { new_size } else { map.size });
         if new_size > map.size {
@@ -401,18 +444,18 @@ impl Pool {
             w.sync().map_err(|e| e.to_string())?;
         }
         nm.validate()?;
-        self.save_map(vmid, disk, &nm)?;
+        self.save_disk_map(id, &nm)?;
         Ok(n)
     }
 
-    /// Full repack of a disk (copy live content into fresh objects). Used by tests/GC shrink path.
-    pub fn repack_disk(&self, vmid: &str, disk: usize) -> Result<usize, String> {
-        self.fold_disk(vmid, disk)?;
+    /// Full repack of a pool disk (copy live content into fresh objects). Used by tests/GC shrink path.
+    pub fn repack_disk_id(&self, id: &str) -> Result<usize, String> {
+        self.fold_disk_id(id)?;
         if self.is_flat() {
-            let size = self.load_map(vmid, disk)?.size;
-            return self.repack_flat_to(vmid, disk, size);
+            let size = self.load_disk_map(id)?.size;
+            return self.repack_flat_to(id, size);
         }
-        let map = self.load_map(vmid, disk)?;
+        let map = self.load_disk_map(id)?;
         let cdc = self.manifest.cdc;
         let exts = self.encode_range(&map, None, cdc, 0, map.size)?;
         let mut nm = DiskMap::new(map.size);
@@ -421,20 +464,26 @@ impl Pool {
         }
         nm.validate()?;
         self.objects.flush().map_err(|e| format!("flush objects: {e}"))?;
-        self.save_map(vmid, disk, &nm)?;
+        self.save_disk_map(id, &nm)?;
         Ok(exts.len())
+    }
+
+    /// Repack the pool disk attached at (vmid, disk) (adapter).
+    pub fn repack_disk(&self, vmid: &str, disk: usize) -> Result<usize, String> {
+        let meta = self.read_meta(vmid)?;
+        let id = self.vm_disk_id(&meta, disk)?;
+        self.repack_disk_id(&id)
     }
 
     /// Read coverage helper used by import: write a raw stream as a brand new map.
     pub(crate) fn import_stream<R: Read>(
         &self,
-        vmid: &str,
-        disk: usize,
+        id: &str,
         reader: &mut R,
         keep_size: u64,
     ) -> Result<(DiskMap, u64, usize), String> {
         if self.is_flat() {
-            return self.import_stream_flat(vmid, disk, reader, keep_size);
+            return self.import_stream_flat(id, reader, keep_size);
         }
         let cdc = self.manifest.cdc;
         let mut chunker = Chunker::new(cdc);
@@ -471,8 +520,7 @@ impl Pool {
         }
         map.validate()?;
         self.objects.flush().map_err(|e| format!("flush objects: {e}"))?;
-        self.save_map(vmid, disk, &map)?;
-        let _ = vmid;
+        self.save_disk_map(id, &map)?;
         Ok((map, pos, chunks_n))
     }
 
@@ -480,8 +528,7 @@ impl Pool {
     /// pieces skipped, zstd per record. Returns (map, bytes, records).
     fn import_stream_flat<R: Read>(
         &self,
-        vmid: &str,
-        disk: usize,
+        id: &str,
         reader: &mut R,
         keep_size: u64,
     ) -> Result<(DiskMap, u64, usize), String> {
@@ -520,7 +567,7 @@ impl Pool {
             map.size = pos;
         }
         map.validate()?;
-        self.save_map(vmid, disk, &map)?;
+        self.save_disk_map(id, &map)?;
         Ok((map, pos, records))
     }
 }

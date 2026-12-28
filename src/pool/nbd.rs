@@ -745,7 +745,9 @@ mod tests {
     }
 
     fn test_vm(pool: &Pool) -> crate::vm::VmMeta {
-        let meta = crate::vm::VmMeta::new_default("aa11bb22".into(), "nbdtest".into(), "x86_64".into());
+        let d = pool.create_disk("nbdtest-disk0", 20480).unwrap();
+        let mut meta = crate::vm::VmMeta::new_default("aa11bb22".into(), "nbdtest".into(), "x86_64".into());
+        meta.disks = vec![crate::vm::DiskCfg::attach(d.id)];
         pool.create_vm(&meta).unwrap();
         meta
     }
@@ -859,8 +861,9 @@ mod tests {
     fn nbd_read_write_flush_trim_roundtrip() {
         let (pool, dir) = setup("rw");
         let meta = test_vm(&pool);
+        let did = meta.disks[0].disk.clone();
         let map = pool.load_map(&meta.id, 0).unwrap();
-        let disk = LiveDisk::new("disk0".into(), 0, map.clone(), pool.objects.clone(), pool.segs.clone(), false, FlushMode::Safe, pool.vm_dir(&meta.id)).unwrap();
+        let disk = LiveDisk::new("disk0".into(), 0, map.clone(), pool.objects.clone(), pool.segs.clone(), false, FlushMode::Safe, pool.disk_dir(&did)).unwrap();
         let sock = dir.join("run").join("test.nbd");
         let mut srv = NbdServer::start(sock.clone(), vec![disk.clone()]).unwrap();
 
@@ -931,8 +934,9 @@ mod tests {
     fn nbd_out_of_bounds_error_no_payload() {
         let (pool, dir) = setup("oob");
         let meta = test_vm(&pool);
+        let did = meta.disks[0].disk.clone();
         let map = pool.load_map(&meta.id, 0).unwrap();
-        let disk = LiveDisk::new("disk0".into(), 0, map, pool.objects.clone(), pool.segs.clone(), false, FlushMode::Safe, pool.vm_dir(&meta.id)).unwrap();
+        let disk = LiveDisk::new("disk0".into(), 0, map, pool.objects.clone(), pool.segs.clone(), false, FlushMode::Safe, pool.disk_dir(&did)).unwrap();
         let sock = dir.join("run").join("oob.nbd");
         let srv = NbdServer::start(sock.clone(), vec![disk]).unwrap();
         let mut c = TestClient::connect(&sock, "disk0");

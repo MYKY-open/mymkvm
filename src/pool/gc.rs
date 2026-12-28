@@ -34,14 +34,12 @@ impl Pool {
         }
         let mut rep = GcReport::default();
 
-        // 1. fold every VM's deltas
-        for m in self.list_vms()? {
-            let r = self.fold_vm(&m.id)?;
-            rep.fold.new_objects += r.new_objects;
-            rep.fold.bytes_rechunked += r.bytes_rechunked;
-            rep.fold.torn_bytes += r.torn_bytes;
-            rep.fold.disks.extend(r.disks);
-        }
+        // 1. fold every pool disk's deltas
+        let r = self.fold_all_disks()?;
+        rep.fold.new_objects += r.new_objects;
+        rep.fold.bytes_rechunked += r.bytes_rechunked;
+        rep.fold.torn_bytes += r.torn_bytes;
+        rep.fold.disks.extend(r.disks);
 
         // 2. mark: all live maps + all snapshot maps
         let marked = self.marked_objects()?;
@@ -72,25 +70,18 @@ impl Pool {
         use super::seg;
         let mut rep = GcReport::default();
         // 1. commit pending deltas (flat fold = no data rewrite)
-        for m in self.list_vms()? {
-            for d in Pool::pool_disks(&m) {
-                if let Some(r) = self.fold_disk(&m.id, d)? {
-                    rep.fold.torn_bytes += r.torn_bytes;
-                    rep.fold.disks.push(r);
-                }
+        let fr = self.fold_all_disks()?;
+        rep.fold.torn_bytes += fr.torn_bytes;
+        rep.fold.disks.extend(fr.disks);
+        // 2. collect every map file (every pool disk map + snapshot maps)
+        let mut map_paths: Vec<std::path::PathBuf> = Vec::new();
+        for pd in self.list_disks() {
+            let p = self.disk_map_path(&pd.id);
+            if p.is_file() {
+                map_paths.push(p);
             }
         }
-        // 2. collect every map file (live per-VM maps + snapshot maps)
-        let mut map_paths: Vec<std::path::PathBuf> = Vec::new();
-        let mut seen_paths: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
         for m in self.list_vms()? {
-            for d in Pool::pool_disks(&m) {
-                // resolve shared/attached disks to their owning map; skip dangling sources
-                let Ok(p) = self.resolved_map_path(&m, d) else { continue };
-                if p.is_file() && seen_paths.insert(p.clone()) {
-                    map_paths.push(p);
-                }
-            }
             if let Ok(rd) = fs::read_dir(self.snapshots_dir(&m.id)) {
                 for de in rd.flatten() {
                     if let Ok(files) = fs::read_dir(de.path()) {
@@ -200,12 +191,12 @@ impl Pool {
     /// All object ids referenced by any live map or snapshot map.
     pub fn marked_objects(&self) -> Result<HashSet<Hash>, String> {
         let mut set = HashSet::new();
-        for m in self.list_vms()? {
-            for d in Pool::pool_disks(&m) {
-                if let Ok(map) = self.load_map_for(&m, d) {
-                    map.referenced_hashes(&mut set);
-                }
+        for pd in self.list_disks() {
+            if let Ok(map) = self.load_disk_map(&pd.id) {
+                map.referenced_hashes(&mut set);
             }
+        }
+        for m in self.list_vms()? {
             if let Ok(rd) = fs::read_dir(self.snapshots_dir(&m.id)) {
                 for de in rd.flatten() {
                     if let Ok(files) = fs::read_dir(de.path()) {

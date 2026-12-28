@@ -146,17 +146,14 @@ and `exfatprogs` for the filesystem-trim tests; missing tools are skipped with a
 - The QEMU that mymkvm downloads/builds is GPLv2 and is not distributed with this repo.
 - mymkvm itself is MIT licensed — see [LICENSE](LICENSE).
 
-## Sharing disks between VMs
+## Disks are pool objects
 
-Each pool disk row in the VM editor has a **source** dropdown listing every other VM's pool disks. Three modes:
+Disks are **named, pool-level objects** (`pool/disks/<id>/{disk.toml, disk.map, delta logs}`), created and managed in the **Pool tab** — VMs only reference them by id, and new VMs start with **no disks**.
 
-- **clone (default)** – on Save the source map is copied into this VM (instant, no data copy, no extra space thanks to the shared object/segment pool). Afterwards the disk is independent: writes in either VM never affect the other. Label shows `clone of <vmid>:<disk>`.
-- **attach rw (exclusive)** – both VMs use the *same* map (like plugging the same physical disk into two machines). A per-disk flock guarantees only one running VM holds it for writing; the other gets `disk d0 (vmid:0) is in use by another running VM`.
-- **attach ro (shared)** – read-only view of the source map: several running VMs may attach it at the same time (QEMU drive `readonly=on`, NBD export advertises READ_ONLY and rejects writes/trim). A writer (owner or rw attach) is blocked while any reader holds the disk.
-
-Details:
-- Locks: `data/run/disk-<owner-vmid>-<disk>.lock` (exclusive for own/write disks, shared for read-only attachments).
-- Attached disks' writes are journalled in the attaching VM's delta dir and folded into the **owner's** map; GC and flat compaction follow the source and count the owner map once.
-- Snapshots are refused while a VM has attached (rw/ro) disks (`clone` them first); import/trim are refused on attached disks; export works.
-- Deleting a VM is refused while another VM references one of its disks; detaching in the referencing VM is just switching its source back to "own disk".
-- Stats attribute an attached disk's bytes to its owner only.
+- **Pool tab → Pool disks**: create (name + size), clone (instant copy-on-write map copy, `cloned_from` label), rename, resize (grow = extend map; shrink = full repack), import raw/qcow2, export, offline trim free space, delete (refused while attached). Shows attachments, map size, extents and unfolded deltas per disk.
+- **VM editor → Disks**: attach existing pool disks from a dropdown (one row per attachment), toggle per-attachment **ro**, detach (last disk only; the pool disk itself stays). Image files (`raw`/`qcow2` paths) remain attachable as `[image file]` entries.
+- **Sharing**: the same pool disk may be attached to several VMs.
+  - read-write attachments take an **exclusive** per-disk flock (`data/run/disk-<id>.lock`) while a VM runs — a second writer gets `disk d0 ('name') is in use by another running VM`.
+  - `ro` attachments take a shared flock and reach QEMU as `readonly=on`; the NBD export advertises `NBD_FLAG_READ_ONLY` and rejects WRITE/TRIM/WRITE_ZEROES with `EROFS`; several VMs may read it concurrently, no writer can run meanwhile.
+- **Deleting a VM keeps its pool disks** (delete them explicitly in the Pool tab; GC reclaims chunks then). Snapshots are refused while a disk is shared/read-only attached; snapshot clone creates fresh pool disks from the snapshot maps.
+- **Migration**: on first open, the old per-VM layout (`vms/<vmid>/disk<N>.map` + deltas, including legacy `source = vmid:disk` refs) is moved into named pool disks (`<vmname>-disk<N>`) and metas/snapshot metas are rewritten automatically.

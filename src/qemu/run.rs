@@ -263,11 +263,16 @@ pub fn build_argv(paths: &Paths, meta: &VmMeta, ctx: &RunCtx) -> Result<Vec<Stri
                 let export = format!("disk{i}");
                 let url = format!("nbd+unix:///{export}?socket={}", ctx.nbd_socket.display());
                 let id = format!("d{i}");
-                // resolve shared sources: read-only attachments get a read-only drive
-                let loader = |vid: &str| {
-                    crate::vm::load_meta(&paths.data.join("pool").join("vms").join(vid).join("meta")).ok()
-                };
-                let ro = crate::vm::resolve_disk_ref(meta, i, &loader).map_err(|e| format!("disk{i}: {e}"))?.readonly;
+                // pool disks are named pool-level objects; validate the attachment and check
+                // whether it is attached read-only
+                let did = d.disk.trim();
+                if did.is_empty() {
+                    return Err(format!("disk{i}: no pool disk selected (create one in the Pool tab first)"));
+                }
+                if !paths.data.join("pool").join("disks").join(did).join("disk.toml").is_file() {
+                    return Err(format!("disk{i}: pool disk {did} not found"));
+                }
+                let ro = d.readonly;
                 a.push("-drive".into());
                 if ro {
                     a.push(format!("file={url},if=none,id={id},format=raw,readonly=on"));
@@ -475,6 +480,14 @@ mod tests {
         (p, d)
     }
 
+    /// Fake pool disk object on disk + attachment cfg for argv tests.
+    fn fake_disk(p: &Paths, id: &str) -> crate::vm::DiskCfg {
+        let dir = p.data.join("pool").join("disks").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("disk.toml"), format!("id = \"{id}\"\nname = \"d-{id}\"\nsize_mb = 20480\n")).unwrap();
+        crate::vm::DiskCfg::attach(id)
+    }
+
     fn ctx(p: &Paths, vmid: &str, kvm: bool) -> RunCtx {
         let mut c = RunCtx::for_vm(p, vmid);
         c.kvm = kvm;
@@ -485,6 +498,7 @@ mod tests {
     fn x86_argv_shape() {
         let (p, d) = paths("x86");
         let mut m = VmMeta::new_default("aabbccdd".into(), "win".into(), "x86_64".into());
+        m.disks = vec![fake_disk(&p, "dd000001")];
         m.vcpus = 2;
         m.hostfwd.push("tcp::2222-:22".into());
         let c = ctx(&p, &m.id, true);
@@ -547,6 +561,7 @@ mod tests {
         m.cdrom = Some("images/x.iso".into());
         let img = p.images().join("disk.qcow2");
         std::fs::write(&img, b"QFI\xfbxxxx").unwrap();
+        m.disks = vec![fake_disk(&p, "dd000002")];
         m.disks.push(DiskCfg::image("images/disk.qcow2"));
         let c = ctx(&p, &m.id, false);
         let a = build_argv(&p, &m, &c).unwrap();
@@ -599,6 +614,7 @@ mod tests {
     fn disk_flush_modes_set_qemu_cache() {
         let (p, d) = paths("flush");
         let mut m = VmMeta::new_default("ee11ff22".into(), "f".into(), "x86_64".into());
+        m.disks = vec![fake_disk(&p, "dd000003")];
         let c = ctx(&p, &m.id, false);
         let s = build_argv(&p, &m, &c).unwrap().join(" ");
         assert!(s.contains("cache=writeback"), "{s}");
@@ -666,31 +682,26 @@ mod tests {
     #[test]
     fn shared_disk_readonly_drive_in_argv() {
         let (p, d) = paths("sharedargv");
-        let vdir = p.data.join("pool").join("vms");
-        let owner = VmMeta::new_default("bb001100".into(), "o".into(), "x86_64".into());
+        let ddir = p.data.join("pool").join("disks").join("cc001100");
+        std::fs::create_dir_all(&ddir).unwrap();
+        std::fs::write(ddir.join("disk.toml"), "id = \"cc001100\"\nname = \"data\"\nsize_mb = 64\n").unwrap();
         let mut att = VmMeta::new_default("bb001101".into(), "a".into(), "x86_64".into());
-        att.disks[0].source = "bb001100:0".into();
-        att.disks[0].mode = "ro".into();
-        for m in [&owner, &att] {
-            let dir = vdir.join(&m.id);
-            std::fs::create_dir_all(&dir).unwrap();
-            crate::vm::save_meta(&dir.join("meta"), m).unwrap();
-        }
+        att.disks = vec![crate::vm::DiskCfg::attach("cc001100")];
+        att.disks[0].readonly = true;
         let c = ctx(&p, &att.id, false);
         let s = build_argv(&p, &att, &c).unwrap().join(" ");
         assert!(s.contains("id=d0,format=raw,readonly=on"), "ro attach gets a readonly drive: {s}");
         assert!(!s.contains("discard=unmap"), "{s}");
         // rw attach: normal writable drive
         let mut att_rw = att.clone();
-        att_rw.disks[0].mode = "rw".into();
-        crate::vm::save_meta(&vdir.join(&att_rw.id).join("meta"), &att_rw).unwrap();
+        att_rw.disks[0].readonly = false;
         let s = build_argv(&p, &att_rw, &c).unwrap().join(" ");
         assert!(s.contains("discard=unmap,detect-zeroes=unmap"), "{s}");
         assert!(!s.contains("readonly=on"), "{s}");
-        // dangling source is reported as an argv error, not a QEMU crash
-        std::fs::remove_dir_all(vdir.join("bb001100")).unwrap();
+        // missing pool disk is reported as an argv error, not a QEMU crash
+        att_rw.disks[0].disk = "deadbeef".into();
         let e = build_argv(&p, &att_rw, &c).unwrap_err();
-        assert!(e.contains("bb001100"), "{e}");
+        assert!(e.contains("deadbeef"), "{e}");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -725,6 +736,7 @@ mod tests {
     fn sata_disk_bus_for_legacy_guests() {
         let (p, d) = paths("sata");
         let mut m = VmMeta::new_default("aabb0011".into(), "win7".into(), "x86_64".into());
+        m.disks = vec![fake_disk(&p, "dd000004")];
         m.disk_bus = "sata".into();
         let iso = p.images().join("x.iso");
         std::fs::write(&iso, b"iso").unwrap();
