@@ -798,6 +798,12 @@ impl Pool {
         if !cfg.auto_gc {
             return Ok(None);
         }
+        // flat mode: GC = compaction, which copies every live record into fresh segment files
+        // (rewrites all live data). Never run that automatically after a VM stops — reclaiming
+        // space in flat mode is an explicit Pool-tab action.
+        if self.is_flat() {
+            return Ok(None);
+        }
         let _lock = match fsutil::PoolLock::try_exclusive(&self.data_dir) {
             Ok(l) => l,
             Err(_) => return Ok(None), // a VM is still running (shared lock) or GC in progress

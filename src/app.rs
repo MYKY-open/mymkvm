@@ -422,20 +422,32 @@ impl App {
             }
             rt._lock = None;
         }
-        self.msg(format!("vm {vmid} exited (code {code}); folding delta"));
+        self.msg(if self.pool.is_flat() {
+            format!("vm {vmid} exited (code {code}); committing flat deltas (segments are linked, no data rewrite)")
+        } else {
+            format!("vm {vmid} exited (code {code}); folding delta")
+        });
         let pool = self.pool.clone();
         let tx = self.tx.clone();
         let vmid2 = vmid.clone();
         let agcfg = self.autogc.clone();
         thread::spawn(move || {
             let res = pool.fold_vm(&vmid2).map(|r| {
-                let mut m = format!(
-                    "folded {} disk(s): {} records, {} new objects, {} rechunked",
-                    r.disks.len(),
-                    r.disks.iter().map(|d| d.records).sum::<u64>(),
-                    r.new_objects,
-                    fmt_bytes(r.bytes_rechunked)
-                );
+                let mut m = if pool.is_flat() {
+                    format!(
+                        "committed {} flat disk(s): {} records linked into segments (no data rewrite)",
+                        r.disks.len(),
+                        r.disks.iter().map(|d| d.records).sum::<u64>()
+                    )
+                } else {
+                    format!(
+                        "folded {} disk(s): {} records, {} new objects, {} rechunked",
+                        r.disks.len(),
+                        r.disks.iter().map(|d| d.records).sum::<u64>(),
+                        r.new_objects,
+                        fmt_bytes(r.bytes_rechunked)
+                    )
+                };
                 match pool.auto_gc_if_needed(&agcfg) {
                     Ok(Some(g)) => m.push_str(&format!(
                         " · auto-GC swept {} objects ({})",
@@ -1568,18 +1580,24 @@ impl App {
             }
         });
         ui.horizontal(|ui| {
-            let mut changed = false;
-            changed |= ui.checkbox(&mut self.autogc.auto_gc, "auto-GC after a VM stops & folds").changed();
-            if self.autogc.auto_gc {
-                ui.label("when dead >");
-                changed |= ui
-                    .add(egui::DragValue::new(&mut self.autogc.threshold_mb).range(1..=1 << 20).suffix(" MiB"))
-                    .changed();
+            if self.pool.is_flat() {
+                let mut on = self.autogc.auto_gc;
+                ui.add_enabled(false, egui::Checkbox::new(&mut on, "auto-GC after a VM stops & folds"));
+                ui.small("flat mode: GC = compaction (copies all live records into fresh segments = full rewrite), so it never runs automatically — use Run GC when you want to reclaim space");
+            } else {
+                let mut changed = false;
+                changed |= ui.checkbox(&mut self.autogc.auto_gc, "auto-GC after a VM stops & folds").changed();
+                if self.autogc.auto_gc {
+                    ui.label("when dead >");
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut self.autogc.threshold_mb).range(1..=1 << 20).suffix(" MiB"))
+                        .changed();
+                }
+                if changed {
+                    let _ = crate::pool::save_auto_gc(&self.paths, &self.autogc);
+                }
+                ui.small("sweeps unreferenced objects (no data rewrite); skipped automatically while another VM is running");
             }
-            if changed {
-                let _ = crate::pool::save_auto_gc(&self.paths, &self.autogc);
-            }
-            ui.small("skipped automatically while another VM is running");
         });
         ui.separator();
         ui.strong("Pool usage per disk");
@@ -2503,7 +2521,7 @@ impl App {
                                 "Dedup: identical data across different disks, clones and snapshots is stored only once.",
                                 "Snapshots and disk clones stay cheap; only changed chunks exist on disk.",
                                 "Fold re-chunks the changed regions and writes new objects: roughly 1.5-2x bytes written per guest byte.",
-                                "GC sweeps objects no map references anymore; free space returns to the filesystem.",
+                                "GC only sweeps objects no map references anymore (no data rewrite); auto-GC can run after a VM stops.",
                                 "Best fit: SSD/HDD storage, several VMs or clones of similar systems, frequent snapshots.",
                             ],
                             "Use chunked mode",
@@ -2513,9 +2531,9 @@ impl App {
                             "flat — append-only, write once",
                             [
                                 "Guest writes are appended as zstd-compressed records to segment files; nothing is re-chunked or rewritten.",
-                                "Fold only commits the map, so writes land about once (lowest write amplification).",
+                                "Stopping the VM only commits the map (delta logs are hard-linked into segments, no data rewrite): guest writes land about once.",
                                 "No dedup: the same data written by two disks is stored twice (compression still applies per record).",
-                                "No chunk-level reclaim: GC compacts segments by copying still-live records into fresh files.",
+                                "No chunk-level reclaim: GC compacts segments by copying still-live records into fresh files (a full rewrite of live data), so it runs only when you press Run GC.",
                                 "Snapshots still work (maps are copied); clones copy the map and then share nothing.",
                                 "Best fit: USB sticks / write-sensitive or slow storage, one-off OS installs.",
                             ],

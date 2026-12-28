@@ -150,7 +150,9 @@ and `exfatprogs` for the filesystem-trim tests; missing tools are skipped with a
 
 Disks are **named, pool-level objects** (`pool/disks/<id>/{disk.toml, disk.map, delta logs}`), created and managed in the **Pool tab** — VMs only reference them by id, and new VMs start with **no disks**.
 
-- **Pool tab → Pool disks**: create (name + size), clone (instant copy-on-write map copy, `cloned_from` label), rename, resize (grow = extend map; shrink = full repack), import raw/qcow2, export, offline trim free space, delete (refused while attached). Shows attachments, map size, extents and unfolded deltas per disk.
+- **Flat mode never auto-compacts** (GC = copying live records into fresh segments); run GC manually when you want space back — stopping a VM only commits the map (delta logs are hard-linked, no data rewrite).
+
+**Pool tab → Pool disks**: create (name + size), clone (instant copy-on-write map copy, `cloned_from` label), rename, resize (grow = extend map; shrink = full repack), import raw/qcow2, export, offline trim free space, delete (refused while attached). Shows attachments, map size, extents and unfolded deltas per disk.
 - **VM editor → Disks**: attach existing pool disks from a dropdown (one row per attachment), toggle per-attachment **ro**, detach (last disk only; the pool disk itself stays). Image files (`raw`/`qcow2` paths) remain attachable as `[image file]` entries.
 - **Sharing**: the same pool disk may be attached to several VMs.
   - read-write attachments take an **exclusive** per-disk flock (`data/run/disk-<id>.lock`) while a VM runs — a second writer gets `disk d0 ('name') is in use by another running VM`.

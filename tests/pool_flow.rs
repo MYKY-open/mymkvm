@@ -950,6 +950,38 @@ fn flat_qemu_io_speaks_our_nbd() {
     let _ = _p;
 }
 
+#[test]
+fn flat_auto_gc_skipped_compaction_is_manual() {
+    use mymkvm::pool::AutoGcConfig;
+    let (_p, pool) = setup_flat("flatagc");
+    mkvm(&pool, "fa9c0001", 8);
+    // write + overwrite + fold -> some records become dead
+    {
+        let live = pool.start_live("fa9c0001").unwrap();
+        live.disks[0].write(0, &rand_bytes(2 << 20, 7)).unwrap();
+        live.stop();
+    }
+    pool.fold_vm("fa9c0001").unwrap();
+    {
+        let live = pool.start_live("fa9c0001").unwrap();
+        live.disks[0].write(0, &rand_bytes(2 << 20, 9)).unwrap();
+        live.stop();
+    }
+    pool.fold_vm("fa9c0001").unwrap();
+    let st = pool.stats().unwrap();
+    assert!(st.dead_bytes > 0, "overwritten records are dead: {}", st.dead_bytes);
+    // auto-GC must be skipped in flat mode (compaction would rewrite live data), even with a tiny threshold
+    let cfg = AutoGcConfig { auto_gc: true, threshold_mb: 1 };
+    assert!(pool.auto_gc_if_needed(&cfg).unwrap().is_none(), "flat mode must not auto-compact");
+    assert_eq!(pool.stats().unwrap().dead_bytes, st.dead_bytes, "no compaction happened");
+    // explicit GC compacts and reclaims
+    let g = pool.gc().unwrap();
+    assert!(g.swept_bytes > 0, "compaction reclaimed dead records: {g:?}");
+    assert_eq!(pool.stats().unwrap().dead_bytes, 0);
+    let got = read_disk(&pool, "fa9c0001", 0, 0, 2 << 20);
+    assert_eq!(got, rand_bytes(2 << 20, 9), "live content preserved by compaction");
+}
+
 // ---------- flat pool mode (append-only segments, no dedup, ~1x writes) ----------
 
 fn setup_flat(name: &str) -> (Paths, Pool) {
