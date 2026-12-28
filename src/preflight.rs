@@ -82,19 +82,46 @@ pub fn run_checks(paths: &Paths, arches: &[String]) -> Vec<Check> {
         },
     });
 
-    // build toolchain (system-provided, C1)
-    let mut missing = Vec::new();
-    for tool in ["gcc", "meson", "ninja", "python3", "tar", "curl", "git"] {
+    // build toolchain (system-provided, C1).
+    // NOTE: meson is NOT required on PATH — QEMU's configure bootstraps meson into its own
+    // python venv (mkvenv, needs network the first time). A C compiler (gcc or clang),
+    // ninja, python3 (with venv+ensurepip), pkg-config, tar, curl and git are needed.
+    let mut missing: Vec<&str> = Vec::new();
+    let have_gcc = which("gcc");
+    let have_clang = which("clang");
+    if !have_gcc && !have_clang {
+        missing.push("gcc (or clang)");
+    }
+    for tool in ["ninja", "python3", "pkg-config", "tar", "curl", "git"] {
         if !which(tool) {
             missing.push(tool);
         }
     }
+    let py_venv_ok = if which("python3") {
+        Command::new("python3")
+            .args(["-c", "import venv, ensurepip"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    if which("python3") && !py_venv_ok {
+        missing.push("python3 venv/ensurepip module");
+    }
+    let meson_on_path = which("meson");
     out.push(Check {
         id: "toolchain",
         label: "QEMU build toolchain".into(),
         level: if missing.is_empty() { Level::Ok } else { Level::Warn },
         detail: if missing.is_empty() {
-            "gcc, meson, ninja, python3, tar, curl, git found".into()
+            let cc = if have_clang { "clang" } else { "gcc" };
+            let meson_note = if meson_on_path {
+                "meson"
+            } else {
+                "meson bootstrapped by QEMU configure (needs network once)"
+            };
+            format!("{cc}, ninja, python3, pkg-config, tar, curl, git found; {meson_note}")
         } else {
             format!("missing build tools: {} (needed to build QEMU)", missing.join(", "))
         },

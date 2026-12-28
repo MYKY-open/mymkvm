@@ -36,7 +36,7 @@ No root, no libvirt, no daemons — everything lives in one data directory next 
 - Linux x86_64 with a Wayland session
 - `/dev/kvm` optional (x86 guests get KVM acceleration; otherwise TCG)
 - **To build mymkvm**: Rust (stable, 1.80+) and a C toolchain for the Rust deps
-- **To build QEMU** (via the app, you don't build it by hand): `gcc` or `clang`, `g++`/`clang++`, `meson`, `ninja`, `python3`, `pkg-config`, `glib2` dev, `pixman` dev, **SDL2** dev (`--enable-sdl`), `git`, `curl`, `tar`, `bzip2`/`xz`
+- **To build QEMU** (via the app, you don't build it by hand): `gcc` or `clang`, `g++`/`clang++`, `ninja`, `python3` (with venv+ensurepip), `pkg-config`, `glib2` dev, `pixman` dev, **SDL2** dev (`--enable-sdl`), `git`, `curl`, `tar`, `bzip2`/`xz`. `meson` is **not** required on PATH — QEMU's configure bootstraps it into its own venv (first build needs network)
 - Optional: `qemu-img`/`qemu-io` system tools (import/export/tests use the built ones), `pkexec` + `udevadm` for one-click USB udev rules
 
 ### Arch Linux
