@@ -95,9 +95,13 @@ pub struct VmMeta {
     /// Audio device via QEMU -audiodev sdl (default off).
     #[serde(default)]
     pub audio: bool,
-    /// Serial console log to data/logs/<vmid>-serial.log (default off).
+    /// Legacy serial flag (kept for old metas): log to data/logs/<vmid>-serial.log.
     #[serde(default)]
     pub serial: bool,
+    /// Serial console: "off" | "file" (log file) | "window" (QEMU vc text window).
+    /// Empty = fall back to the legacy `serial` bool.
+    #[serde(default)]
+    pub serial_mode: String,
     /// virtio-serial guest agent channel (default off; only useful with an agent in the guest).
     #[serde(default)]
     pub guest_agent: bool,
@@ -129,6 +133,20 @@ fn default_true() -> bool {
 }
 
 impl VmMeta {
+    /// Effective serial console mode: "off" | "file" | "window".
+    pub fn serial_mode(&self) -> &str {
+        match self.serial_mode.trim() {
+            "" => {
+                if self.serial {
+                    "file"
+                } else {
+                    "off"
+                }
+            }
+            other => other,
+        }
+    }
+
     /// New VM defaults: one vCPU per host physical core, 2 GiB RAM, 20 GiB pool disk.
     pub fn new_default(id: String, name: String, arch: String) -> VmMeta {
         let cores = host_cpu_topology().0.clamp(1, 64) as u32;
@@ -156,6 +174,7 @@ impl VmMeta {
             hostfwd: Vec::new(),
             audio: false,
             serial: false,
+            serial_mode: String::new(),
             guest_agent: false,
         }
     }

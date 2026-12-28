@@ -296,10 +296,17 @@ pub fn build_argv(paths: &Paths, meta: &VmMeta, ctx: &RunCtx) -> Result<Vec<Stri
         }
         usb_devs.push(parse_usb_spec(spec)?);
     }
+    // Non-x86 machines have no PS/2 keyboard: give them a USB keyboard + tablet, otherwise
+    // firmware/GRUB menus cannot be driven at all.
+    let usb_input = !is_x86 && matches!(arch, "aarch64" | "riscv64" | "loongarch64" | "arm");
     // CD-ROM (plain ISO path field). x86 guests get an IDE/ATAPI drive (Win7 has no xHCI driver).
     let cdrom_needs_xhci = meta.cdrom.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some() && !is_x86;
-    if cdrom_needs_xhci || !usb_devs.is_empty() {
+    if cdrom_needs_xhci || !usb_devs.is_empty() || usb_input {
         a.extend(["-device".to_string(), "qemu-xhci,id=xhci".into()]);
+    }
+    if usb_input {
+        a.extend(["-device".to_string(), "usb-kbd,bus=xhci.0".into()]);
+        a.extend(["-device".to_string(), "usb-tablet,bus=xhci.0".into()]);
     }
     if let Some(iso) = meta.cdrom.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let p = resolve_vm_path(paths, iso);
@@ -384,9 +391,15 @@ pub fn build_argv(paths: &Paths, meta: &VmMeta, ctx: &RunCtx) -> Result<Vec<Stri
         ]);
     }
 
-    // serial console log (per-VM toggle, default off)
-    if meta.serial {
-        a.extend(["-serial".to_string(), format!("file:{}", ctx.serial_log.display())]);
+    // serial console (per-VM): off | file log | QEMU text-console window (vc)
+    match meta.serial_mode() {
+        "file" => {
+            a.extend(["-serial".to_string(), format!("file:{}", ctx.serial_log.display())]);
+        }
+        "window" => {
+            a.extend(["-serial".to_string(), "vc".into()]);
+        }
+        _ => {}
     }
 
     // advanced escape hatch: raw extra QEMU args appended verbatim
@@ -581,6 +594,47 @@ mod tests {
         m.disk_flush = "debounce".into();
         let s = build_argv(&p, &m, &c).unwrap().join(" ");
         assert!(s.contains("cache=writeback"), "{s}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn serial_modes_and_nonx86_usb_input() {
+        let (p, d) = paths("sermodes");
+        // fake riscv64 binary + edk2 blobs for the argv check
+        std::fs::write(p.qemu_inst().join("bin").join("qemu-system-riscv64"), "#!/bin/true\n").unwrap();
+        let fw = p.firmware().join("riscv64");
+        std::fs::create_dir_all(&fw).unwrap();
+        std::fs::write(fw.join("code.fd"), b"CODE").unwrap();
+        std::fs::write(fw.join("vars.fd"), b"VARS").unwrap();
+        let mut m = VmMeta::new_default("aa11bb44".into(), "s".into(), "riscv64".into());
+        let c = ctx(&p, &m.id, false);
+        let s = build_argv(&p, &m, &c).unwrap().join(" ");
+        // non-x86 gets USB keyboard + tablet on an xhci controller (no PS/2 there)
+        assert!(s.contains("qemu-xhci,id=xhci"), "{s}");
+        assert!(s.contains("usb-kbd,bus=xhci.0"), "{s}");
+        assert!(s.contains("usb-tablet,bus=xhci.0"), "{s}");
+        assert!(!s.contains("-serial"), "{s}");
+        // serial to QEMU text-console window
+        m.serial_mode = "window".into();
+        let s = build_argv(&p, &m, &c).unwrap().join(" ");
+        assert!(s.contains("-serial vc"), "{s}");
+        // serial to log file
+        m.serial_mode = "file".into();
+        let s = build_argv(&p, &m, &c).unwrap().join(" ");
+        assert!(s.contains(&format!("-serial file:{}", p.logs().join("aa11bb44-serial.log").display())), "{s}");
+        // legacy flag still maps to file log when serial_mode is empty
+        m.serial_mode = String::new();
+        m.serial = true;
+        let s = build_argv(&p, &m, &c).unwrap().join(" ");
+        assert!(s.contains(&format!("-serial file:{}", p.logs().join("aa11bb44-serial.log").display())), "{s}");
+        // x86 keeps PS/2: no extra USB input devices
+        let mut x = VmMeta::new_default("aa11bb45".into(), "x".into(), "x86_64".into());
+        let cx = ctx(&p, &x.id, false);
+        let sx = build_argv(&p, &x, &cx).unwrap().join(" ");
+        assert!(!sx.contains("usb-kbd"), "{sx}");
+        x.serial_mode = "window".into();
+        let sx = build_argv(&p, &x, &cx).unwrap().join(" ");
+        assert!(sx.contains("-serial vc"), "{sx}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

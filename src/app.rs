@@ -1287,9 +1287,23 @@ impl App {
 
                         ui.label("Serial console");
                         ui.horizontal(|ui| {
-                            ui.add_enabled(!running, egui::Checkbox::new(&mut d.serial, "log to file (default off)"));
-                            if d.serial {
-                                ui.small(self.paths.logs().join(format!("{vmid}-serial.log")).display().to_string());
+                            ui.add_enabled_ui(!running, |ui| {
+                                egui::ComboBox::from_id_salt("serial_mode_combo")
+                                    .selected_text(serial_mode_label(d.serial_mode()))
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut d.serial_mode, "off".into(), "off");
+                                        ui.selectable_value(&mut d.serial_mode, "file".into(), "log to file");
+                                        ui.selectable_value(&mut d.serial_mode, "window".into(), "QEMU text-console window (vc)");
+                                    });
+                            });
+                            match d.serial_mode() {
+                                "file" => {
+                                    ui.small(self.paths.logs().join(format!("{vmid}-serial.log")).display().to_string());
+                                }
+                                "window" => {
+                                    ui.small("opens a second QEMU window with the serial console");
+                                }
+                                _ => {}
                             }
                         });
                         ui.end_row();
@@ -1801,6 +1815,14 @@ fn nic_model_label(s: &str) -> &'static str {
         "e1000" => "e1000 (legacy Intel)",
         "rtl8139" => "rtl8139 (legacy)",
         _ => "virtio-net",
+    }
+}
+
+fn serial_mode_label(m: &str) -> &'static str {
+    match m {
+        "file" => "log to file",
+        "window" => "window (vc)",
+        _ => "off",
     }
 }
 
