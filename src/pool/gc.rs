@@ -118,7 +118,7 @@ impl Pool {
         // 3. scan segments, decide per segment, copy live records of partially-dead segments
         let segdir = self.segments_dir();
         let mut remap: std::collections::HashMap<(u64, u64), (u64, u64)> = std::collections::HashMap::new();
-        let mut delete_paths: Vec<std::path::PathBuf> = Vec::new();
+        let mut delete_paths: Vec<(u64, std::path::PathBuf)> = Vec::new();
         let mut kept_objects = 0usize;
         let mut kept_bytes = 0u64;
         let mut swept_objects = 0usize;
@@ -137,7 +137,7 @@ impl Pool {
                 // nothing referenced -> drop the whole file
                 swept_objects += recs.len();
                 swept_bytes += filesize;
-                delete_paths.push(path);
+                delete_paths.push((id, path));
                 continue;
             }
             let dead_bytes = filesize - ref_bytes;
@@ -160,7 +160,7 @@ impl Pool {
             }
             w.sync().map_err(|e| e.to_string())?;
             swept_bytes += filesize.saturating_sub(recs.iter().map(|(_, s, _, _)| *s).sum::<u64>());
-            delete_paths.push(path);
+            delete_paths.push((id, path));
         }
         // 4. remap all maps (live + snapshot) before deleting old segments
         if !remap.is_empty() {
@@ -180,8 +180,9 @@ impl Pool {
             }
             let _ = crate::fsutil::sync_dir(&segdir);
         }
-        // 5. delete old segments
-        for p in delete_paths {
+        // 5. delete old segments (drop cached handles + decompressed records first)
+        for (id, p) in delete_paths {
+            self.segs.forget(id);
             let _ = fs::remove_file(&p);
         }
         let _ = crate::fsutil::sync_dir(&segdir);

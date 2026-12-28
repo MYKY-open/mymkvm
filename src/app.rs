@@ -1046,6 +1046,37 @@ impl App {
                         });
                         ui.end_row();
 
+                        ui.label("Disk flush");
+                        ui.horizontal(|ui| {
+                            ui.add_enabled_ui(!running, |ui| {
+                                egui::ComboBox::from_id_salt("disk_flush_combo")
+                                    .selected_text(flush_label(&d.disk_flush))
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut d.disk_flush, "safe".into(), "safe — fdatasync on every guest flush");
+                                        ui.selectable_value(&mut d.disk_flush, "lazy".into(), "lazy — ignore guest flushes (fastest on USB)");
+                                        ui.selectable_value(&mut d.disk_flush, "debounce".into(), "debounce — sync at most every 5 s");
+                                    });
+                            });
+                            match d.disk_flush.trim() {
+                                "lazy" => {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(240, 200, 120),
+                                        "risk: power loss / unplug can lose recently flushed data (guest FS damage possible)",
+                                    );
+                                }
+                                "debounce" => {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(240, 200, 120),
+                                        "risk: up to ~5 s of flushed data can be lost on power loss / unplug",
+                                    );
+                                }
+                                _ => {
+                                    ui.small("default: durable, but guest flushes stall on slow USB");
+                                }
+                            }
+                        });
+                        ui.end_row();
+
                         ui.label("CD-ROM ISO");
                         ui.horizontal(|ui| {
                             let mut iso = d.cdrom.clone().unwrap_or_default();
@@ -1770,6 +1801,14 @@ fn nic_model_label(s: &str) -> &'static str {
         "e1000" => "e1000 (legacy Intel)",
         "rtl8139" => "rtl8139 (legacy)",
         _ => "virtio-net",
+    }
+}
+
+fn flush_label(f: &str) -> &'static str {
+    match f.trim() {
+        "lazy" => "lazy (no flush sync)",
+        "debounce" => "debounce (5 s)",
+        _ => "safe (fdatasync)",
     }
 }
 

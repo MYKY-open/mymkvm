@@ -7,7 +7,7 @@
 
 use super::delta::{self, CSUM_LEN, FLAG_ZERO, FLAG_ZSTD, HDR_LEN_V2, REC_MAGIC_V2};
 use crate::fsutil::pread_exact;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -26,16 +26,32 @@ pub fn alloc_id() -> u64 {
     ((nanos & 0x003f_ffff_ffff_ffff) << 10) | seq
 }
 
-/// Handle to a directory of segment files (clone is cheap; open file handles are cached).
+/// Decompressed-record cache budget (per store handle, shared by all NBD readers).
+const REC_CACHE_BYTES: usize = 64 << 20;
+
+#[derive(Default)]
+struct RecCache {
+    map: HashMap<(u64, u64), Arc<Vec<u8>>>,
+    order: VecDeque<(u64, u64)>,
+    bytes: usize,
+}
+
+/// Handle to a directory of segment files (clone is cheap; open file handles + decompressed
+/// compressed records are cached).
 #[derive(Clone)]
 pub struct SegStore {
     root: PathBuf,
     open: Arc<Mutex<HashMap<u64, Arc<File>>>>,
+    cache: Arc<Mutex<RecCache>>,
 }
 
 impl SegStore {
     pub fn new(root: impl Into<PathBuf>) -> SegStore {
-        SegStore { root: root.into(), open: Arc::new(Mutex::new(HashMap::new())) }
+        SegStore {
+            root: root.into(),
+            open: Arc::new(Mutex::new(HashMap::new())),
+            cache: Arc::new(Mutex::new(RecCache::default())),
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -100,12 +116,37 @@ impl SegStore {
             pread_exact(&f, payload_off + skip, dst).map_err(|e| format!("seg {id} read: {e}"))?;
             return Ok(());
         }
-        let mut comp = vec![0u8; comp_len as usize];
-        pread_exact(&f, payload_off, &mut comp).map_err(|e| format!("seg {id} read payload: {e}"))?;
-        let raw = zstd::bulk::decompress(&comp, len as usize).map_err(|e| format!("seg {id} decompress: {e}"))?;
-        if raw.len() as u64 != len {
-            return Err(format!("seg {id}: decompressed len {} != {len}", raw.len()));
-        }
+        // compressed record: check the decompressed-record cache first
+        let key = (id, rec_off);
+        let hit = self.cache.lock().unwrap().map.get(&key).cloned();
+        let raw = match hit {
+            Some(r) => r,
+            None => {
+                let mut comp = vec![0u8; comp_len as usize];
+                pread_exact(&f, payload_off, &mut comp).map_err(|e| format!("seg {id} read payload: {e}"))?;
+                let raw = Arc::new(
+                    zstd::bulk::decompress(&comp, len as usize).map_err(|e| format!("seg {id} decompress: {e}"))?,
+                );
+                if raw.len() as u64 != len {
+                    return Err(format!("seg {id}: decompressed len {} != {len}", raw.len()));
+                }
+                if raw.len() <= REC_CACHE_BYTES {
+                    let mut g = self.cache.lock().unwrap();
+                    if !g.map.contains_key(&key) {
+                        while g.bytes + raw.len() > REC_CACHE_BYTES {
+                            let Some(old) = g.order.pop_front() else { break };
+                            if let Some(v) = g.map.remove(&old) {
+                                g.bytes -= v.len();
+                            }
+                        }
+                        g.bytes += raw.len();
+                        g.order.push_back(key);
+                        g.map.insert(key, raw.clone());
+                    }
+                }
+                raw
+            }
+        };
         let s = skip as usize;
         dst.copy_from_slice(&raw[s..s + dst.len()]);
         Ok(())
@@ -125,9 +166,17 @@ impl SegStore {
         Ok(HDR_LEN_V2 as u64 + payload + CSUM_LEN as u64)
     }
 
-    /// Drop a cached file handle (after deleting/rewriting a segment).
+    /// Drop cached handles + decompressed records for a segment (after deleting it).
     pub fn forget(&self, id: u64) {
         self.open.lock().unwrap().remove(&id);
+        let mut g = self.cache.lock().unwrap();
+        let keys: Vec<(u64, u64)> = g.map.keys().filter(|(sid, _)| *sid == id).copied().collect();
+        for k in keys {
+            if let Some(v) = g.map.remove(&k) {
+                g.bytes -= v.len();
+            }
+        }
+        g.order.retain(|(sid, _)| *sid != id);
     }
 }
 

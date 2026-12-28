@@ -52,6 +52,11 @@ pub struct VmMeta {
     /// Disk controller: "virtio" (default) | "sata" (AHCI/IDE, works in Win7/Vista without drivers).
     #[serde(default = "default_disk_bus")]
     pub disk_bus: String,
+    /// Guest flush handling: "safe" (default, fdatasync on every guest flush) | "lazy"
+    /// (ignore guest flushes, sync at shutdown/fold; fastest on USB) | "debounce"
+    /// (sync at most every 5 s).
+    #[serde(default = "default_disk_flush")]
+    pub disk_flush: String,
     /// NIC model: "virtio" (default) | "e1000e" | "e1000" | "rtl8139".
     /// (Windows has no in-box virtio-net driver -> pick e1000e/rtl8139 there.)
     #[serde(default = "default_nic_model")]
@@ -107,6 +112,9 @@ fn default_disk_bus() -> String {
 fn default_nic_model() -> String {
     "virtio".into()
 }
+fn default_disk_flush() -> String {
+    "safe".into()
+}
 fn default_gpu() -> String {
     "std".into()
 }
@@ -134,6 +142,7 @@ impl VmMeta {
             vcpus: cores,
             firmware: default_firmware(),
             disk_bus: default_disk_bus(),
+            disk_flush: default_disk_flush(),
             nic_model: default_nic_model(),
             usb_hosts: Vec::new(),
             extra_args: Vec::new(),

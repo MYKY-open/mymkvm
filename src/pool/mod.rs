@@ -598,7 +598,7 @@ impl Pool {
         for d in Pool::pool_disks(&meta) {
             let map = self.load_map(vmid, d)?;
             let export = format!("disk{d}");
-            let ld = nbd::LiveDisk::new(export, d, map, self.objects.clone(), self.segs.clone(), self.is_flat(), self.vm_dir(vmid))
+            let ld = nbd::LiveDisk::new(export, d, map, self.objects.clone(), self.segs.clone(), self.is_flat(), nbd::FlushMode::parse(&meta.disk_flush), self.vm_dir(vmid))
                 .map_err(|e| format!("open live delta for disk{d}: {e}"))?;
             disks.push(ld);
         }

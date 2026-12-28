@@ -20,6 +20,7 @@ No root, no libvirt, no daemons — everything lives in one data directory next 
 **VM management**
 - Per-VM: machine dropdown (from `qemu-system-<arch> -machine help`), CPU model, RAM, vCPUs with **pin to physical cores** (sched_setaffinity on the vCPU threads), **firmware dropdown** (`auto` / `seabios` BIOS / `ovmf` UEFI / custom blob, per-VM UEFI vars), **GPU dropdown** (std VGA, virtio-gpu, virtio-gpu-gl virgl 3D, VMware SVGA, ramfb, none), **display mode** (SDL window, SDL + OpenGL, headless), **window scaling** (fit / pixel-perfect 1:1 / integer 2x-3x — needs the patched QEMU build, applied automatically), disks (pool or plain image), ISO + boot order
 - **Disk bus**: `virtio` (fast, needs guest drivers) or `sata` (AHCI/IDE — works out-of-the-box in Windows 7/10)
+- **Disk flush mode** dropdown: `safe` (fdatasync on every guest flush, default) · `lazy` (ignore guest flushes, sync at shutdown/fold — fastest on USB, power-loss risk shown inline) · `debounce` (sync at most every 5 s)
 - **NIC model**: `virtio-net`, `e1000e`, `e1000`, `rtl8139` (+ slirp hostfwd rules, stable MAC)
 - **USB passthrough** (`usb-host` on a USB3 controller) with a live host-device picker and one-click **udev rule** install (`uaccess`, via pkexec)
 - Optional SDL audio, serial log file, virtio-serial guest-agent channel (off by default), raw extra QEMU args

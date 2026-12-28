@@ -19,6 +19,31 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 pub const MAX_XFER: u64 = 32 << 20;
+/// Shared decompressed-chunk cache per NBD connection (chunked mode reads).
+const CHUNK_CACHE_BYTES: usize = 128 << 20;
+/// Debounced flush mode syncs at most this often.
+const FLUSH_DEBOUNCE: Duration = Duration::from_secs(5);
+
+/// How guest FLUSH requests are handled (see `VmMeta::disk_flush`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlushMode {
+    /// fdatasync on every guest flush (default, durable).
+    Safe,
+    /// Acknowledge flushes without syncing — fast on slow USB, loses recent data on power loss.
+    Lazy,
+    /// Sync at most every FLUSH_DEBOUNCE seconds.
+    Debounce,
+}
+
+impl FlushMode {
+    pub fn parse(s: &str) -> FlushMode {
+        match s.trim() {
+            "lazy" => FlushMode::Lazy,
+            "debounce" => FlushMode::Debounce,
+            _ => FlushMode::Safe,
+        }
+    }
+}
 
 // protocol constants
 const NBD_MAGIC: &[u8; 8] = b"NBDMAGIC";
@@ -72,6 +97,8 @@ pub struct LiveDisk {
     store: ObjectStore,
     segs: SegStore,
     dir: PathBuf,
+    flush_mode: FlushMode,
+    last_sync: Mutex<std::time::Instant>,
     state: RwLock<LiveState>,
 }
 
@@ -84,6 +111,7 @@ impl LiveDisk {
         store: ObjectStore,
         segs: SegStore,
         flat: bool,
+        flush_mode: FlushMode,
         vm_dir: PathBuf,
     ) -> io::Result<Arc<LiveDisk>> {
         let writer = DeltaWriter::create_with(&vm_dir, disk_idx, flat)?;
@@ -97,6 +125,9 @@ impl LiveDisk {
             store,
             segs,
             dir: vm_dir,
+            flush_mode,
+            // make sure the very first flush really syncs in debounce mode
+            last_sync: Mutex::new(std::time::Instant::now() - FLUSH_DEBOUNCE - Duration::from_secs(1)),
             state: RwLock::new(LiveState { overlay, writer, cur_seg: 0 }),
         }))
     }
@@ -154,8 +185,23 @@ impl LiveDisk {
     }
 
     pub fn flush(&self) -> io::Result<()> {
-        let mut st = self.state.write().map_err(|_| io::Error::other("overlay lock poisoned"))?;
-        st.writer.sync()
+        match self.flush_mode {
+            FlushMode::Lazy => Ok(()),
+            FlushMode::Debounce => {
+                let mut last = self.last_sync.lock().unwrap();
+                if last.elapsed() < FLUSH_DEBOUNCE {
+                    return Ok(());
+                }
+                let mut st = self.state.write().map_err(|_| io::Error::other("overlay lock poisoned"))?;
+                st.writer.sync()?;
+                *last = std::time::Instant::now();
+                Ok(())
+            }
+            FlushMode::Safe => {
+                let mut st = self.state.write().map_err(|_| io::Error::other("overlay lock poisoned"))?;
+                st.writer.sync()
+            }
+        }
     }
 }
 
@@ -476,7 +522,7 @@ fn transmission(disk: &Arc<LiveDisk>, r: &mut BufReader<UnixStream>, w: UnixStre
     let nworkers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 8);
     let (tx_read, rx_read) = std::sync::mpsc::channel::<ReadJob>();
     let rx_read = Arc::new(Mutex::new(rx_read));
-    let cache = Arc::new(ChunkCache::new(64 << 20));
+    let cache = Arc::new(ChunkCache::new(CHUNK_CACHE_BYTES));
     let mut read_workers = Vec::with_capacity(nworkers);
     for _ in 0..nworkers {
         let rx = rx_read.clone();
@@ -736,7 +782,7 @@ mod tests {
         let (pool, dir) = setup("rw");
         let meta = test_vm(&pool);
         let map = pool.load_map(&meta.id, 0).unwrap();
-        let disk = LiveDisk::new("disk0".into(), 0, map.clone(), pool.objects.clone(), pool.segs.clone(), false, pool.vm_dir(&meta.id)).unwrap();
+        let disk = LiveDisk::new("disk0".into(), 0, map.clone(), pool.objects.clone(), pool.segs.clone(), false, FlushMode::Safe, pool.vm_dir(&meta.id)).unwrap();
         let sock = dir.join("run").join("test.nbd");
         let mut srv = NbdServer::start(sock.clone(), vec![disk.clone()]).unwrap();
 
@@ -781,11 +827,34 @@ mod tests {
     }
 
     #[test]
+    fn flush_modes_ok() {
+        let (pool, d) = setup("flushmodes");
+        let mut meta = test_vm(&pool);
+        for mode in ["safe", "lazy", "debounce"] {
+            meta.disk_flush = mode.into();
+            pool.save_meta(&meta).unwrap();
+            let live = pool.start_live(&meta.id).unwrap();
+            let ld = live.disks[0].clone();
+            ld.write(65536, b"hello").unwrap();
+            assert!(ld.flush().is_ok(), "flush in {mode}");
+            assert!(ld.flush().is_ok(), "second flush in {mode}");
+            let cache = ChunkCache::new(1 << 20);
+            let mut buf = vec![0u8; 5];
+            ld.read(65536, &mut buf, &cache).unwrap();
+            assert_eq!(&buf, b"hello");
+            drop(ld);
+            live.stop();
+            pool.fold_vm(&meta.id).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn nbd_out_of_bounds_error_no_payload() {
         let (pool, dir) = setup("oob");
         let meta = test_vm(&pool);
         let map = pool.load_map(&meta.id, 0).unwrap();
-        let disk = LiveDisk::new("disk0".into(), 0, map, pool.objects.clone(), pool.segs.clone(), false, pool.vm_dir(&meta.id)).unwrap();
+        let disk = LiveDisk::new("disk0".into(), 0, map, pool.objects.clone(), pool.segs.clone(), false, FlushMode::Safe, pool.vm_dir(&meta.id)).unwrap();
         let sock = dir.join("run").join("oob.nbd");
         let srv = NbdServer::start(sock.clone(), vec![disk]).unwrap();
         let mut c = TestClient::connect(&sock, "disk0");

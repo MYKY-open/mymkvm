@@ -237,6 +237,8 @@ pub fn build_argv(paths: &Paths, meta: &VmMeta, ctx: &RunCtx) -> Result<Vec<Stri
 
     // disks
     let is_x86 = matches!(arch, "x86_64" | "i386");
+    // lazy flush mode: tell QEMU the disk has no write cache flush requirement (BDRV_O_NO_FLUSH)
+    let cache_mode = if meta.disk_flush.trim() == "lazy" { "unsafe" } else { "writeback" };
     let sata = meta.disk_bus.trim() == "sata" && is_x86;
     let mut next_ide = 0usize;
     let mut pool_disks = 0usize;
@@ -260,7 +262,7 @@ pub fn build_argv(paths: &Paths, meta: &VmMeta, ctx: &RunCtx) -> Result<Vec<Stri
                 let id = format!("d{i}");
                 a.push("-drive".into());
                 a.push(format!(
-                    "file={url},if=none,id={id},format=raw,cache=writeback,discard=unmap,detect-zeroes=unmap"
+                    "file={url},if=none,id={id},format=raw,cache={cache_mode},discard=unmap,detect-zeroes=unmap"
                 ));
                 let bootidx = if i == 0 && !meta.boot_cdrom_first { 1 } else { 3 + i };
                 let dev = disk_dev(&id, bootidx, &mut next_ide);
@@ -274,7 +276,7 @@ pub fn build_argv(paths: &Paths, meta: &VmMeta, ctx: &RunCtx) -> Result<Vec<Stri
                 let fmt = crate::pool::img::sniff_format(&p)?;
                 let id = format!("d{i}");
                 a.push("-drive".into());
-                a.push(format!("file={},if=none,id={id},format={fmt},cache=writeback", p.display()));
+                a.push(format!("file={},if=none,id={id},format={fmt},cache={cache_mode}", p.display()));
                 let bootidx = if pool_disks == 0 && i == 0 && !meta.boot_cdrom_first { 1 } else { 3 + i };
                 let dev = disk_dev(&id, bootidx, &mut next_ide);
                 a.extend(["-device".to_string(), dev]);
@@ -561,6 +563,23 @@ mod tests {
         let s = build_argv(&p, &m, &c).unwrap().join(" ");
         assert!(s.contains("-display none"), "{s}");
         assert!(!s.contains("-device VGA") && !s.contains("virtio-vga") && !s.contains("vmware-svga"), "{s}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn disk_flush_modes_set_qemu_cache() {
+        let (p, d) = paths("flush");
+        let mut m = VmMeta::new_default("ee11ff22".into(), "f".into(), "x86_64".into());
+        let c = ctx(&p, &m.id, false);
+        let s = build_argv(&p, &m, &c).unwrap().join(" ");
+        assert!(s.contains("cache=writeback"), "{s}");
+        m.disk_flush = "lazy".into();
+        let s = build_argv(&p, &m, &c).unwrap().join(" ");
+        assert!(s.contains("cache=unsafe"), "{s}");
+        assert!(!s.contains("cache=writeback"));
+        m.disk_flush = "debounce".into();
+        let s = build_argv(&p, &m, &c).unwrap().join(" ");
+        assert!(s.contains("cache=writeback"), "{s}");
         let _ = std::fs::remove_dir_all(&d);
     }
 
