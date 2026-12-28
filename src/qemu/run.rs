@@ -201,9 +201,16 @@ pub fn build_argv(paths: &Paths, meta: &VmMeta, ctx: &RunCtx) -> Result<Vec<Stri
         meta.machine.trim().to_string()
     };
     a.extend(["-machine".to_string(), machine]);
-    // TCG guests (non-x86): give the translation-block cache more room than the 128 MiB
-    // default (less TB cache thrashing/retranslation for big guest workloads).
-    a.extend(["-accel".to_string(), if kvm { "kvm".into() } else { "tcg,tb-size=512".into() }]);
+    // TCG guests (non-x86): translation-block cache size is per-VM (`tcg_tb_size_mb`,
+    // default 1 GiB; 0 = let QEMU pick min(1 GiB, host RAM/8)).
+    let accel = if kvm {
+        "kvm".to_string()
+    } else if meta.tcg_tb_size_mb == 0 {
+        "tcg".to_string()
+    } else {
+        format!("tcg,tb-size={}", meta.tcg_tb_size_mb)
+    };
+    a.extend(["-accel".to_string(), accel]);
     let cpu = if meta.cpu.trim().is_empty() {
         vm::default_cpu(arch, kvm).to_string()
     } else {
@@ -245,6 +252,11 @@ pub fn build_argv(paths: &Paths, meta: &VmMeta, ctx: &RunCtx) -> Result<Vec<Stri
     let sata = meta.disk_bus.trim() == "sata" && is_x86;
     let mut next_ide = 0usize;
     let mut pool_disks = 0usize;
+    // virtio-blk: run the block data path on its own iothread so guest I/O (pool NBD
+    // client / image files) does not share the main loop + BQL with the vCPU threads.
+    if !sata && !meta.disks.is_empty() {
+        a.extend(["-object".to_string(), "iothread,id=io0".into()]);
+    }
     for (i, d) in meta.disks.iter().enumerate() {
         let disk_dev = |id: &str, bootidx: usize, next_ide: &mut usize| -> String {
             if sata {
@@ -252,9 +264,9 @@ pub fn build_argv(paths: &Paths, meta: &VmMeta, ctx: &RunCtx) -> Result<Vec<Stri
                 *next_ide += 1;
                 format!("ide-hd,drive={id},bus=ide.{bus},bootindex={bootidx}")
             } else if pci {
-                format!("virtio-blk-pci,drive={id},bootindex={bootidx}")
+                format!("virtio-blk-pci,drive={id},bootindex={bootidx},iothread=io0")
             } else {
-                format!("virtio-blk-device,drive={id},bootindex={bootidx}")
+                format!("virtio-blk-device,drive={id},bootindex={bootidx},iothread=io0")
             }
         };
         match d.kind {
@@ -567,8 +579,44 @@ mod tests {
         assert!(s.contains("if=pflash,format=raw,unit=0,readonly=on"));
         assert!(s.contains("efivars.fd"), "vars copy expected: {s}");
         assert!(s.contains("-cpu max"));
-        // kvm only applies to x86 host guests; TCG gets a larger TB cache
-        assert!(s.contains("-accel tcg,tb-size=512"), "{s}");
+        // kvm only applies to x86 host guests; TCG gets a larger TB cache (default 1 GiB)
+        assert!(s.contains("-accel tcg,tb-size=1024"), "{s}");
+        // no disks -> no iothread object
+        assert!(!s.contains("iothread"), "{s}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn tcg_tb_size_adjustable_and_virtio_iothread() {
+        let (p, d) = paths("tbsize");
+        let fw = p.firmware().join("aarch64");
+        std::fs::create_dir_all(&fw).unwrap();
+        std::fs::write(fw.join("code.fd"), b"CODE").unwrap();
+        std::fs::write(fw.join("vars.fd"), b"VARS").unwrap();
+        let mut m = VmMeta::new_default("99aabbcc".into(), "arm".into(), "aarch64".into());
+        m.disks = vec![fake_disk(&p, "dd000009")];
+        let c = ctx(&p, &m.id, false);
+        // default 1024 MiB; virtio-blk device runs on the iothread
+        let s = build_argv(&p, &m, &c).unwrap().join(" ");
+        assert!(s.contains("-accel tcg,tb-size=1024"), "{s}");
+        assert!(s.contains("-object iothread,id=io0"), "{s}");
+        assert!(s.contains("virtio-blk-pci,drive=d0,bootindex=1,iothread=io0"), "{s}");
+        // user-adjustable
+        m.tcg_tb_size_mb = 2048;
+        let s = build_argv(&p, &m, &c).unwrap().join(" ");
+        assert!(s.contains("-accel tcg,tb-size=2048"), "{s}");
+        // 0 = QEMU's own default: plain -accel tcg, no tb-size
+        m.tcg_tb_size_mb = 0;
+        let s = build_argv(&p, &m, &c).unwrap().join(" ");
+        assert!(s.contains("-accel tcg -cpu max"), "{s}");
+        assert!(!s.contains("tb-size"), "{s}");
+        // x86 SATA disks stay on IDE and get no iothread
+        let mut x = VmMeta::new_default("aabb0011".into(), "x".into(), "x86_64".into());
+        x.disks = vec![fake_disk(&p, "dd00000a")];
+        let c = ctx(&p, &x.id, false);
+        let s = build_argv(&p, &x, &c).unwrap().join(" ");
+        assert!(s.contains("ide-hd,drive=d0,bus=ide.0,bootindex=1"), "{s}");
+        assert!(!s.contains("iothread"), "{s}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

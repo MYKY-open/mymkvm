@@ -1023,6 +1023,21 @@ impl App {
                         }
                         ui.end_row();
 
+                        if !matches!(d.arch.as_str(), "x86_64" | "i386") {
+                            ui.label("TCG TB cache");
+                            ui.horizontal(|ui| {
+                                ui.add_enabled(
+                                    !running,
+                                    egui::DragValue::new(&mut d.tcg_tb_size_mb).range(0..=4096).speed(64).suffix(" MiB"),
+                                )
+                                .on_hover_text(
+                                    "translation-block cache size for TCG guests; 0 = QEMU default (min(1 GiB, host RAM/8))",
+                                );
+                                ui.small("default 1024 = 1 GiB; 0 = automatic");
+                            });
+                            ui.end_row();
+                        }
+
                         ui.label("Firmware");
                         ui.horizontal(|ui| {
                             let fw = d.firmware.trim().to_string();

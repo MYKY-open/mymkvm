@@ -119,6 +119,10 @@ pub struct VmMeta {
     /// Pin vCPU threads one-per-physical-core (needs vcpus <= host physical cores).
     #[serde(default = "default_true")]
     pub pin_vcpus: bool,
+    /// TCG translation-block cache size in MiB (emulated/non-KVM guests only).
+    /// 0 = leave it to QEMU (min(1 GiB, host RAM / 8)). Default 1024 (1 GiB).
+    #[serde(default = "default_tcg_tb_size")]
+    pub tcg_tb_size_mb: u64,
     /// Emulated GPU: "std" (VGA, default) | "virtio" | "virtio-gl" | "vmware" | "ramfb" | "none".
     #[serde(default = "default_gpu")]
     pub gpu: String,
@@ -188,6 +192,11 @@ fn default_window_scale() -> String {
 fn default_true() -> bool {
     true
 }
+/// Default TCG translation-block cache: 1 GiB (was QEMU's min(1 GiB, RAM/8); older
+/// QEMU releases defaulted much lower, so pin the 1 GiB explicitly).
+fn default_tcg_tb_size() -> u64 {
+    1024
+}
 
 impl VmMeta {
     /// Effective serial console mode: "off" | "file" | "window".
@@ -223,6 +232,7 @@ impl VmMeta {
             usb_hosts: Vec::new(),
             extra_args: Vec::new(),
             pin_vcpus: true,
+            tcg_tb_size_mb: default_tcg_tb_size(),
             gpu: default_gpu(),
             display: default_display(),
             window_scale: default_window_scale(),
@@ -501,6 +511,17 @@ mod tests {
         assert!(!m.audio);
         assert!(!m.serial);
         assert_eq!(m.firmware, "auto");
+        assert_eq!(m.tcg_tb_size_mb, 1024, "TCG TB cache default is 1 GiB");
+    }
+
+    #[test]
+    fn old_meta_without_tcg_tb_size_gets_1g_default() {
+        let m = VmMeta::new_default("id".into(), "n".into(), "aarch64".into());
+        let s = to_toml(&m).unwrap();
+        let old: String = s.lines().filter(|l| !l.starts_with("tcg_tb_size_mb")).collect::<Vec<_>>().join("\n");
+        assert!(!old.contains("tcg_tb_size_mb"));
+        let back: VmMeta = from_toml(&old).unwrap();
+        assert_eq!(back.tcg_tb_size_mb, 1024);
     }
 
     #[test]

@@ -18,6 +18,7 @@ No root, no libvirt, no daemons — everything lives in one data directory next 
 
 **VM management**
 - Per-VM: machine dropdown (from `qemu-system-<arch> -machine help`), CPU model, RAM, vCPUs with **pin to physical cores** (sched_setaffinity on the vCPU threads), **firmware dropdown** (`auto` / `seabios` BIOS / `ovmf` UEFI / custom blob, per-VM UEFI vars), **GPU dropdown** (std VGA, virtio-gpu, virtio-gpu-gl virgl 3D, VMware SVGA, ramfb, none), **input dropdown** (auto: PS/2 on x86 / USB keyboard+tablet elsewhere; PS/2; USB), **serial console dropdown** (off / log to file / QEMU vc window), **display mode** (SDL window, SDL + OpenGL, headless), **window scaling** (fit / pixel-perfect 1:1 / integer 2x-3x — patched into QEMU's SDL 2D renderer, OpenGL console viewport and OpenGL scanout blit; `mymkvm build-qemu --rebuild` re-applies the patches to the pinned source), disks (pool or plain image), ISO + boot order
+- **Emulated (TCG) guests**: MTTCG + `-cpu max`, user-adjustable **translation-block cache** (`tcg_tb_size_mb`, default 1024 = 1 GiB, 0 = QEMU auto), vCPU threads pinned to physical cores, virtio-blk data path on an **iothread**
 - **Disk bus**: `sata` (AHCI/IDE, default on x86 — works out-of-the-box in every guest) or `virtio` (fast, needs guest drivers; default on non-x86)
 - **NIC model**: `e1000e` (default — inbox drivers everywhere), `e1000`, `rtl8139`, `virtio-net` (needs guest drivers)
 - **Disk flush mode** dropdown: `safe` (commit + fsync on every guest flush, default) · `lazy` (commit only at stop / buffer full — fastest on USB, power-loss risk shown inline) · `debounce` (commit at most every 5 s)
@@ -29,7 +30,7 @@ No root, no libvirt, no daemons — everything lives in one data directory next 
 
 **QEMU build from source**
 - Fetches the pinned release/git-main tarball, verifies sha256, configures, `ninja` builds and installs into `data/qemu/inst`
-- Build options (GUI + `build-qemu` CLI, persisted in `data/state/build.toml`): compiler `auto` (clang+lld if installed) / `gcc` / `clang`, **LTO**, **`-march=native`** (off = portable), delete source+build tree after install (`-O3` always on)
+- Build options (GUI + `build-qemu` CLI, persisted in `data/state/build.toml`): compiler `auto` (clang+lld if installed) / `gcc` / `clang`, **LTO**, **`-march=native`** (off = portable), delete source+build tree after install (`-O3` always on; `--enable-membarrier` always on)
 - Firmware: pinned prebuilt edk2 blobs for aarch64/riscv64/loongarch64/x86_64 (button in the QEMU Build tab)
 
 ## Requirements

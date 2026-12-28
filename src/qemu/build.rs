@@ -106,6 +106,10 @@ pub fn default_configure_flags(prefix: &Path, target_list: &[String], opts: &Bui
         "--disable-guest-agent".into(),
         // slirp user-mode networking (bundled subprojects or system lib)
         "--enable-slirp".into(),
+        // membarrier system call: QEMU's meson default is 'disabled'. With it, RCU
+        // read-side barriers are a compiler barrier + syscall instead of a full smp_mb()
+        // on every RCU lock/unlock (Linux 4.14+; this project is Linux-only).
+        "--enable-membarrier".into(),
         // always: -O3 host code
         "-Doptimization=3".into(),
     ];
@@ -493,6 +497,7 @@ mod tests {
         assert!(f.iter().any(|x| x == "--enable-sdl"));
         assert!(f.iter().any(|x| x == "--disable-gtk"));
         assert!(f.iter().any(|x| x == "--enable-slirp"));
+        assert!(f.iter().any(|x| x == "--enable-membarrier"));
         assert!(f.iter().any(|x| x == "-Doptimization=3"));
         assert!(f.iter().any(|x| x == "--enable-lto"));
         assert!(f.iter().any(|x| x.contains("-march=native")));
