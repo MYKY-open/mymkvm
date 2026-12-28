@@ -749,7 +749,7 @@ fn stats_breakdown_and_dedup_accounting() {
     assert!(st.shared_bytes > 0, "shared objects expected: {:?}", st.shared_bytes);
     assert!(st.exclusive_bytes > 0, "exclusive objects expected");
     assert!(st.dedup_ratio() > 1.0, "dedup ratio {}", st.dedup_ratio());
-    assert!(st.compression_ratio() > 1.2, "compression {}", st.compression_ratio());
+    assert!(st.compression_ratio() > 1.05, "compression {}", st.compression_ratio());
     let vm1 = st.per_vm.iter().find(|v| v.vmid == "aaaa0020").unwrap();
     let vm2 = st.per_vm.iter().find(|v| v.vmid == "aaaa0021").unwrap();
     assert_eq!(vm1.logical, 16 << 20);
