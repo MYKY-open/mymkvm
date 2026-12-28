@@ -3,8 +3,9 @@
 
 use super::chunker::{Chunker, CdcParams};
 use super::delta;
-use super::map::{DiskMap, Extent};
+use super::map::{DiskMap, Extent, ExtentRef};
 use super::object::hash_of;
+use super::seg;
 use super::Pool;
 use crate::fsutil;
 use std::io::Read;
@@ -55,7 +56,17 @@ impl Pool {
     }
 
     /// Fold one disk's delta segments into its map, then delete the segments.
+    /// Chunked mode re-chunks+compresses into objects; flat mode commits the delta records
+    /// in place as segment files (no data rewrite, ~0 write amplification).
     pub fn fold_disk(&self, vmid: &str, disk: usize) -> Result<Option<DiskFoldReport>, String> {
+        if self.is_flat() {
+            self.fold_disk_flat(vmid, disk)
+        } else {
+            self.fold_disk_chunked(vmid, disk)
+        }
+    }
+
+    fn fold_disk_chunked(&self, vmid: &str, disk: usize) -> Result<Option<DiskFoldReport>, String> {
         let dir = self.vm_dir(vmid);
         let segs: Vec<_> = delta::list_segments(&dir, disk).into_iter().map(|(_, p)| p).collect();
         if segs.is_empty() {
@@ -102,6 +113,86 @@ impl Pool {
         }
         let _ = fsutil::sync_dir(&dir);
         Ok(Some(rep))
+    }
+
+    /// Flat-mode fold: hardlink each delta log into the segment store (zero data copy),
+    /// rebuild the map with extents pointing at the records, commit atomically, unlink deltas.
+    fn fold_disk_flat(&self, vmid: &str, disk: usize) -> Result<Option<DiskFoldReport>, String> {
+        let dir = self.vm_dir(vmid);
+        let seg_files = delta::list_segments(&dir, disk);
+        if seg_files.is_empty() {
+            return Ok(None);
+        }
+        let seg_paths: Vec<std::path::PathBuf> = seg_files.iter().map(|(_, p)| p.clone()).collect();
+        let map = self.load_map(vmid, disk)?;
+        let (mut overlay, applied, torn) = delta::replay_files(&seg_paths).map_err(|e| format!("replay deltas: {e}"))?;
+        // clip records to disk bounds (defensive; NBD writes are bounds-checked)
+        let size = map.size;
+        let keys: Vec<u64> = overlay.entries.keys().copied().collect();
+        for k in keys {
+            if k >= size {
+                overlay.entries.remove(&k);
+            } else if let Some(e) = overlay.entries.get_mut(&k) {
+                if k + e.len > size {
+                    e.len = size - k;
+                }
+            }
+        }
+        // link each delta log into pool/segments as a permanent segment record file
+        let segdir = self.segments_dir();
+        std::fs::create_dir_all(&segdir).map_err(|e| format!("{}: {e}", segdir.display()))?;
+        let mut ids: Vec<u64> = Vec::with_capacity(seg_files.len());
+        for (_, p) in &seg_files {
+            let id = seg::alloc_id();
+            let dest = self.segs.path_for(id);
+            if std::fs::hard_link(p, &dest).is_err() {
+                // filesystem without hardlinks: fall back to a copy (still no recompression)
+                std::fs::copy(p, &dest).map_err(|e| format!("link/copy {}: {e}", p.display()))?;
+            }
+            if let Ok(f) = std::fs::File::open(&dest) {
+                let _ = f.sync_data();
+            }
+            ids.push(id);
+        }
+        let _ = fsutil::sync_dir(&segdir);
+
+        let mut new_map = map.clone();
+        let dirty = overlay.dirty_ranges();
+        for (a, b) in &dirty {
+            new_map.remove_range(*a, *b)?;
+        }
+        let mut new_extents: Vec<Extent> = Vec::new();
+        for (&start, e) in &overlay.entries {
+            if e.zero || e.len == 0 {
+                continue;
+            }
+            let seg_id = *ids.get(e.seg).ok_or("overlay references unknown delta segment")?;
+            let rec_off = e
+                .data_off
+                .checked_sub(delta::HDR_LEN_V2 as u64)
+                .ok_or("delta record offset underflow")?;
+            new_extents.push(Extent::seg(start, e.len, seg_id, rec_off, 0));
+        }
+        for e in new_extents {
+            new_map.insert_sorted(e);
+        }
+        new_map.validate().map_err(|e| format!("folded map invalid: {e}"))?;
+        // segment data is durable (fsynced above) -> commit map atomically
+        self.save_map(vmid, disk, &new_map)?;
+        // committed: drop the delta names (segment hardlinks keep the data)
+        for (_, p) in &seg_files {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = fsutil::sync_dir(&dir);
+        Ok(Some(DiskFoldReport {
+            disk,
+            records: applied,
+            torn_bytes: torn,
+            new_extents: new_map.extents.len(),
+            new_objects: 0,
+            bytes_rechunked: 0,
+            regions: dirty.len(),
+        }))
     }
 
     /// Chunk logical range [a, b) (overlay-aware) and store objects. Returns new extents.
@@ -183,7 +274,7 @@ impl Pool {
                 for (len, job) in order.drain(..) {
                     if let Some(idx) = job {
                         if let Some(hash) = hashes[idx] {
-                            out.push(Extent { start: *out_pos, len, hash });
+                            out.push(Extent::obj(*out_pos, len, hash));
                         }
                     }
                     *out_pos += len;
@@ -193,7 +284,7 @@ impl Pool {
             };
             while pos < b {
                 let n = ((b - pos) as usize).min(REPACK_BUF);
-                delta::read_logical(src, &self.objects, overlay, pos, &mut buf[..n], None)?;
+                delta::read_logical(src, &self.backing(), overlay, pos, &mut buf[..n], None)?;
                 let chunks = chunker.push(&buf[..n]);
                 dispatch(chunks, &mut order, &mut njobs)?;
                 collect(&mut order, &mut njobs, &mut out, &mut out_pos)?;
@@ -214,6 +305,9 @@ impl Pool {
     /// Grow or shrink a pool disk of a stopped VM.
     /// Grow = instant map extension. Shrink = full repack (v1 contract).
     pub fn resize_disk(&self, vmid: &str, disk: usize, new_size: u64) -> Result<ResizeOutcome, String> {
+        if self.is_flat() {
+            return self.resize_disk_flat(vmid, disk, new_size);
+        }
         self.fold_disk(vmid, disk)?;
         let map = self.load_map(vmid, disk)?;
         let old = map.size;
@@ -243,9 +337,79 @@ impl Pool {
         Ok(ResizeOutcome::Repacked { from: old, to: new_size, objects_written: exts.len() })
     }
 
+    fn resize_disk_flat(&self, vmid: &str, disk: usize, new_size: u64) -> Result<ResizeOutcome, String> {
+        self.fold_disk(vmid, disk)?;
+        let map = self.load_map(vmid, disk)?;
+        let old = map.size;
+        if new_size == 0 {
+            return Err("disk size must be > 0".into());
+        }
+        if new_size == old {
+            return Ok(ResizeOutcome::Grown { from: old, to: new_size });
+        }
+        if new_size > old {
+            let mut m = map;
+            m.size = new_size;
+            m.validate()?;
+            self.save_map(vmid, disk, &m)?;
+            return Ok(ResizeOutcome::Grown { from: old, to: new_size });
+        }
+        let n = self.repack_flat_to(vmid, disk, new_size)?;
+        Ok(ResizeOutcome::Repacked { from: old, to: new_size, objects_written: n })
+    }
+
+    /// Flat repack: copy live records into a fresh segment file (verbatim bytes) and rebuild
+    /// the map for [0, new_size). Old segments become garbage for compaction/GC.
+    fn repack_flat_to(&self, vmid: &str, disk: usize, new_size: u64) -> Result<usize, String> {
+        let map = self.load_map(vmid, disk)?;
+        let target = new_size.min(map.size);
+        let mut nm = DiskMap::new(if new_size < map.size { new_size } else { map.size });
+        if new_size > map.size {
+            nm.size = new_size;
+        }
+        let mut writer: Option<seg::SegWriter> = None;
+        let mut n = 0usize;
+        for e in &map.extents {
+            if e.start >= target {
+                break;
+            }
+            let len = e.len.min(target - e.start);
+            match e.eref {
+                ExtentRef::Obj(h) => {
+                    // shouldn't happen in flat mode, but keep the map valid if it does
+                    nm.insert_sorted(Extent::obj(e.start, len, h));
+                    n += 1;
+                }
+                ExtentRef::Seg { seg: sid, off, skip } => {
+                    let w = match writer.as_mut() {
+                        Some(w) => w,
+                        None => {
+                            let w = seg::SegWriter::create(&self.segs).map_err(|e| e.to_string())?;
+                            writer = Some(w);
+                            writer.as_mut().unwrap()
+                        }
+                    };
+                    let new_off = copy_record(self, sid, off, w)?;
+                    nm.insert_sorted(Extent::seg(e.start, len, w.id(), new_off, skip));
+                    n += 1;
+                }
+            }
+        }
+        if let Some(mut w) = writer {
+            w.sync().map_err(|e| e.to_string())?;
+        }
+        nm.validate()?;
+        self.save_map(vmid, disk, &nm)?;
+        Ok(n)
+    }
+
     /// Full repack of a disk (copy live content into fresh objects). Used by tests/GC shrink path.
     pub fn repack_disk(&self, vmid: &str, disk: usize) -> Result<usize, String> {
         self.fold_disk(vmid, disk)?;
+        if self.is_flat() {
+            let size = self.load_map(vmid, disk)?.size;
+            return self.repack_flat_to(vmid, disk, size);
+        }
         let map = self.load_map(vmid, disk)?;
         let cdc = self.manifest.cdc;
         let exts = self.encode_range(&map, None, cdc, 0, map.size)?;
@@ -267,6 +431,9 @@ impl Pool {
         reader: &mut R,
         keep_size: u64,
     ) -> Result<(DiskMap, u64, usize), String> {
+        if self.is_flat() {
+            return self.import_stream_flat(vmid, disk, reader, keep_size);
+        }
         let cdc = self.manifest.cdc;
         let mut chunker = Chunker::new(cdc);
         let mut buf = vec![0u8; REPACK_BUF];
@@ -283,7 +450,7 @@ impl Pool {
                 chunks_n += 1;
                 if !crate::fsutil::all_zero(&c) {
                     let hash = self.objects.put_nosync(&c).map_err(|e| e.to_string())?;
-                    map.insert_sorted(Extent { start: pos, len, hash });
+                    map.insert_sorted(Extent::obj(pos, len, hash));
                 }
                 pos += len;
             }
@@ -293,7 +460,7 @@ impl Pool {
             chunks_n += 1;
             if !crate::fsutil::all_zero(&c) {
                 let hash = self.objects.put_nosync(&c).map_err(|e| e.to_string())?;
-                map.insert_sorted(Extent { start: pos, len, hash });
+                map.insert_sorted(Extent::obj(pos, len, hash));
             }
             pos += len;
         }
@@ -306,6 +473,64 @@ impl Pool {
         let _ = vmid;
         Ok((map, pos, chunks_n))
     }
+
+    /// Flat-mode import: fixed-size records (64 KiB) appended to one fresh segment, zero
+    /// pieces skipped, zstd per record. Returns (map, bytes, records).
+    fn import_stream_flat<R: Read>(
+        &self,
+        vmid: &str,
+        disk: usize,
+        reader: &mut R,
+        keep_size: u64,
+    ) -> Result<(DiskMap, u64, usize), String> {
+        const REC: usize = 64 * 1024;
+        let mut map = DiskMap::new(keep_size.max(1));
+        let mut writer = seg::SegWriter::create(&self.segs).map_err(|e| e.to_string())?;
+        let seg_id = writer.id();
+        let mut buf = vec![0u8; REC];
+        let mut pos = 0u64;
+        let mut records = 0usize;
+        loop {
+            let mut have = 0usize;
+            while have < REC {
+                let n = reader.read(&mut buf[have..]).map_err(|e| format!("read image: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                have += n;
+            }
+            if have == 0 {
+                break;
+            }
+            let piece = &buf[..have];
+            records += 1;
+            if !crate::fsutil::all_zero(piece) {
+                let (rec_off, _comp) = writer.append(pos, piece, true).map_err(|e| e.to_string())?;
+                map.insert_sorted(Extent::seg(pos, have as u64, seg_id, rec_off, 0));
+            }
+            pos += have as u64;
+            if have < REC {
+                break;
+            }
+        }
+        writer.sync().map_err(|e| e.to_string())?;
+        if pos > map.size {
+            map.size = pos;
+        }
+        map.validate()?;
+        self.save_map(vmid, disk, &map)?;
+        Ok((map, pos, records))
+    }
+}
+
+/// Copy a record verbatim from segment `sid` at `rec_off` into `w`; returns the new record offset.
+pub(crate) fn copy_record(pool: &Pool, sid: u64, rec_off: u64, w: &mut seg::SegWriter) -> Result<u64, String> {
+    let span = pool.segs.record_span(sid, rec_off)? as usize;
+    let mut buf = vec![0u8; span];
+    let path = pool.segs.path_for(sid);
+    let f = std::fs::File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    read_at_exact(&f, rec_off, &mut buf).map_err(|e| e.to_string())?;
+    w.append_raw_bytes(&buf).map_err(|e| e.to_string())
 }
 
 /// Expand dirty ranges so every region boundary aligns with existing extent boundaries.
@@ -349,8 +574,8 @@ pub fn expand_regions(map: &DiskMap, dirty: Vec<(u64, u64)>) -> Vec<(u64, u64)> 
 }
 
 /// Streaming helper used by tests / export: read a logical range from a map.
-pub fn read_map_range(map: &DiskMap, store: &super::object::ObjectStore, off: u64, buf: &mut [u8]) -> Result<(), String> {
-    map.read(store, off, buf).map_err(|e| e.to_string())
+pub fn read_map_range(map: &DiskMap, b: &super::map::Backing, off: u64, buf: &mut [u8]) -> Result<(), String> {
+    map.read(b, off, buf).map_err(|e| e.to_string())
 }
 
 /// Read a raw file fully (utility for tests).

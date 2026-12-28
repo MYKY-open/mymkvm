@@ -104,6 +104,8 @@ pub struct App {
     machine_cache: HashMap<String, Vec<(String, String)>>,
     build_opts: BuildOptions,
     autogc: crate::pool::AutoGcConfig,
+    /// fresh pool (no manifest yet): ask which storage mode to use
+    ask_pool_mode: bool,
     trim_busy: bool,
     usb_picker: bool,
     udev_busy: bool,
@@ -152,6 +154,7 @@ fn wait_exit(exited: &Arc<(Mutex<bool>, Condvar)>, dur: Duration) -> bool {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, paths: Paths) -> Result<App, String> {
         paths.create_all().map_err(|e| format!("create data dirs: {e}"))?;
+        let fresh_pool = !paths.pool().join("manifest").is_file();
         let pool = Pool::open_or_init(&paths.data)?;
         let (tx, rx) = std::sync::mpsc::channel();
         let prefs = preflight::load_prefs(&paths);
@@ -189,6 +192,7 @@ impl App {
             machine_cache: HashMap::new(),
             build_opts,
             autogc,
+            ask_pool_mode: fresh_pool,
             trim_busy: false,
             usb_picker: false,
             udev_busy: false,
@@ -1396,14 +1400,18 @@ impl App {
         let st = self.stats.clone();
         ui.heading("Storage pool");
         ui.label(format!(
-            "pool id {} · generation {} · CDC min {} / avg {} / max {} · {}",
+            "pool id {} · mode {} · generation {} · CDC min {} / avg {} / max {} · {}",
             self.pool.manifest.pool_id,
+            self.pool.manifest.mode,
             self.pool.manifest.generation,
             self.pool.manifest.cdc.min,
             self.pool.manifest.cdc.avg,
             self.pool.manifest.cdc.max,
             self.pool.manifest.algo
         ));
+        if self.pool.is_flat() {
+            ui.small("flat mode: append-only segment records (no dedup, ~1x write); GC = compaction");
+        }
         ui.add_space(8.0);
         egui::Grid::new("pool_stats").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
             ui.label("Logical (sum of guest disks)");
@@ -2141,6 +2149,53 @@ impl App {
                 });
             if !open {
                 self.usb_picker = false;
+            }
+        }
+
+        // --- First-run pool mode chooser ---
+        if self.ask_pool_mode {
+            let mut close = false;
+            egui::Window::new("Choose pool storage mode")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label("This is a new, empty pool. Pick how VM disks are stored (fixed after creation):");
+                    ui.add_space(6.0);
+                    if ui
+                        .add(egui::Button::new("chunked — content-addressed chunks, dedup + compression (default)"))
+                        .on_hover_text(
+                            "Good for similar/cloned VMs and snapshots on normal SSD/HDD storage.\nFold re-chunks + compresses into objects: ~1.5-2x writes per guest byte.",
+                        )
+                        .clicked()
+                    {
+                        match self.pool.set_mode_if_empty("chunked") {
+                            Ok(()) => self.msg("pool mode: chunked"),
+                            Err(e) => self.set_error(e),
+                        }
+                        close = true;
+                    }
+                    if ui
+                        .add(egui::Button::new("flat — append-only segments, no dedup, ~1x writes"))
+                        .on_hover_text(
+                            "Recommended for USB sticks / write-sensitive storage and one-off OS installs.\nRecords are written once (zstd-compressed), fold only commits the map, GC = compaction.",
+                        )
+                        .clicked()
+                    {
+                        match self.pool.set_mode_if_empty("flat") {
+                            Ok(()) => self.msg("pool mode: flat"),
+                            Err(e) => self.set_error(e),
+                        }
+                        close = true;
+                    }
+                    ui.add_space(4.0);
+                    if ui.button("decide later (keep chunked)").clicked() {
+                        close = true;
+                    }
+                });
+            if close {
+                self.ask_pool_mode = false;
+                self.refresh_stats_async();
             }
         }
 

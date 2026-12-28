@@ -9,8 +9,7 @@
 //! MBR (incl. extended/logical) / GPT partitions.
 
 use super::delta::DeltaWriter;
-use super::map::DiskMap;
-use super::object::ObjectStore;
+use super::map::{Backing, DiskMap};
 use super::Pool;
 
 #[derive(Clone, Debug, Default)]
@@ -26,9 +25,9 @@ pub struct TrimReport {
 
 type FsOut = Option<(String, Vec<(u64, u64)>, Vec<String>)>;
 
-fn read_disk(map: &DiskMap, store: &ObjectStore, off: u64, len: u64) -> Result<Vec<u8>, String> {
+fn read_disk(map: &DiskMap, bk: &Backing, off: u64, len: u64) -> Result<Vec<u8>, String> {
     let mut buf = vec![0u8; len as usize];
-    map.read(store, off, &mut buf).map_err(|e| format!("disk read [{off} +{len}): {e}"))?;
+    map.read(bk, off, &mut buf).map_err(|e| format!("disk read [{off} +{len}): {e}"))?;
     Ok(buf)
 }
 
@@ -44,12 +43,12 @@ fn u64le(b: &[u8], o: usize) -> u64 {
 
 // ---------- partition tables ----------
 
-fn parse_partitions(map: &DiskMap, store: &ObjectStore) -> Result<Vec<(u64, u64)>, String> {
-    let sec = read_disk(map, store, 0, 512)?;
+fn parse_partitions(map: &DiskMap, bk: &Backing) -> Result<Vec<(u64, u64)>, String> {
+    let sec = read_disk(map, bk, 0, 512)?;
     // GPT: header at LBA 1
-    if let Ok(h) = read_disk(map, store, 512, 512) {
+    if let Ok(h) = read_disk(map, bk, 512, 512) {
         if &h[0..8] == b"EFI PART" {
-            return parse_gpt(map, store, &h);
+            return parse_gpt(map, bk, &h);
         }
     }
     if u16le(&sec, 510) != 0xAA55 {
@@ -71,7 +70,7 @@ fn parse_partitions(map: &DiskMap, store: &ObjectStore) -> Result<Vec<(u64, u64)
             // extended: walk the EBR chain
             let mut ebr_lba = start;
             for _ in 0..64 {
-                let Ok(ebr) = read_disk(map, store, ebr_lba * 512, 512) else { break };
+                let Ok(ebr) = read_disk(map, bk, ebr_lba * 512, 512) else { break };
                 if u16le(&ebr, 510) != 0xAA55 {
                     break;
                 }
@@ -96,14 +95,14 @@ fn parse_partitions(map: &DiskMap, store: &ObjectStore) -> Result<Vec<(u64, u64)
     Ok(out)
 }
 
-fn parse_gpt(map: &DiskMap, store: &ObjectStore, h: &[u8]) -> Result<Vec<(u64, u64)>, String> {
+fn parse_gpt(map: &DiskMap, bk: &Backing, h: &[u8]) -> Result<Vec<(u64, u64)>, String> {
     let entries_lba = u64le(h, 0x48);
     let n = u32le(h, 0x50) as usize;
     let esz = u32le(h, 0x54) as usize;
     if n == 0 || n > 1024 || esz < 128 || esz > 4096 {
         return Err("bad GPT header".into());
     }
-    let entries = read_disk(map, store, entries_lba * 512, (n * esz) as u64)?;
+    let entries = read_disk(map, bk, entries_lba * 512, (n * esz) as u64)?;
     let mut out = Vec::new();
     for i in 0..n {
         let e = &entries[i * esz..(i + 1) * esz];
@@ -121,8 +120,8 @@ fn parse_gpt(map: &DiskMap, store: &ObjectStore, h: &[u8]) -> Result<Vec<(u64, u
 
 // ---------- NTFS ----------
 
-fn ntfs_free(map: &DiskMap, store: &ObjectStore, base: u64) -> Result<FsOut, String> {
-    let b = read_disk(map, store, base, 512)?;
+fn ntfs_free(map: &DiskMap, bk: &Backing, base: u64) -> Result<FsOut, String> {
+    let b = read_disk(map, bk, base, 512)?;
     if &b[3..11] != b"NTFS    " {
         return Ok(None);
     }
@@ -146,7 +145,7 @@ fn ntfs_free(map: &DiskMap, store: &ObjectStore, base: u64) -> Result<FsOut, Str
 
     let read_record = |idx: u64| -> Result<Vec<u8>, String> {
         let off = base + mft_lcn * cluster + idx * rec_size;
-        let mut rec = read_disk(map, store, off, rec_size)?;
+        let mut rec = read_disk(map, bk, off, rec_size)?;
         if &rec[0..4] != b"FILE" {
             return Err(format!("MFT record {idx} has bad magic"));
         }
@@ -202,7 +201,7 @@ fn ntfs_free(map: &DiskMap, store: &ObjectStore, base: u64) -> Result<FsOut, Str
             if lcn == u64::MAX {
                 bitmap.resize(bitmap.len() + take, 0);
             } else {
-                let b = read_disk(map, store, base + lcn * cluster, take as u64)?;
+                let b = read_disk(map, bk, base + lcn * cluster, take as u64)?;
                 bitmap.extend_from_slice(&b);
             }
             need -= take;
@@ -322,8 +321,8 @@ fn attr_runs(attr: &[u8]) -> Result<Vec<(u64, u64)>, String> {
 
 // ---------- ext2 / ext3 / ext4 ----------
 
-fn ext_free(map: &DiskMap, store: &ObjectStore, base: u64) -> Result<FsOut, String> {
-    let sb = read_disk(map, store, base + 1024, 1024)?;
+fn ext_free(map: &DiskMap, bk: &Backing, base: u64) -> Result<FsOut, String> {
+    let sb = read_disk(map, bk, base + 1024, 1024)?;
     if u16le(&sb, 0x38) != 0xEF53 {
         return Ok(None);
     }
@@ -367,7 +366,7 @@ fn ext_free(map: &DiskMap, store: &ObjectStore, base: u64) -> Result<FsOut, Stri
         return Err("ext group count implausible".into());
     }
     let gdt_off = base + (first_data_block + 1) * block;
-    let gdt = read_disk(map, store, gdt_off, groups * desc_size as u64)?;
+    let gdt = read_disk(map, bk, gdt_off, groups * desc_size as u64)?;
     let name = if incompat & 0x00C0 != 0 {
         "ext4"
     } else if compat & 0x0004 != 0 {
@@ -395,7 +394,7 @@ fn ext_free(map: &DiskMap, store: &ObjectStore, base: u64) -> Result<FsOut, Stri
             continue;
         }
         let bm_bytes = ((g_blocks + 7) / 8).max(1);
-        let bmap = read_disk(map, store, base + bm_block * block, bm_bytes)?;
+        let bmap = read_disk(map, bk, base + bm_block * block, bm_bytes)?;
         let used = |b: u64| -> bool { (bmap[(b / 8) as usize] >> (b % 8)) & 1 != 0 };
         let mut i = 0u64;
         while i < g_blocks {
@@ -420,8 +419,8 @@ fn base_rel(x: u64) -> u64 {
 
 // ---------- FAT12 / 16 / 32 ----------
 
-fn fat_free(map: &DiskMap, store: &ObjectStore, base: u64) -> Result<FsOut, String> {
-    let bs = read_disk(map, store, base, 512)?;
+fn fat_free(map: &DiskMap, bk: &Backing, base: u64) -> Result<FsOut, String> {
+    let bs = read_disk(map, bk, base, 512)?;
     if bs[0] != 0xEB && bs[0] != 0xE9 {
         return Ok(None);
     }
@@ -469,7 +468,7 @@ fn fat_free(map: &DiskMap, store: &ObjectStore, base: u64) -> Result<FsOut, Stri
     if fat_bytes > (64 << 20) {
         return Err("FAT table too large".into());
     }
-    let fat = read_disk(map, store, base + reserved * bps, fat_bytes)?;
+    let fat = read_disk(map, bk, base + reserved * bps, fat_bytes)?;
     let entry = |c: u64| -> u32 {
         match kind {
             12 => {
@@ -524,8 +523,8 @@ fn fat_free(map: &DiskMap, store: &ObjectStore, base: u64) -> Result<FsOut, Stri
 
 // ---------- exFAT ----------
 
-fn exfat_free(map: &DiskMap, store: &ObjectStore, base: u64) -> Result<FsOut, String> {
-    let bs = read_disk(map, store, base, 512)?;
+fn exfat_free(map: &DiskMap, bk: &Backing, base: u64) -> Result<FsOut, String> {
+    let bs = read_disk(map, bk, base, 512)?;
     if &bs[3..11] != b"EXFAT   " {
         return Ok(None);
     }
@@ -552,7 +551,7 @@ fn exfat_free(map: &DiskMap, store: &ObjectStore, base: u64) -> Result<FsOut, St
     if fat_bytes > (64 << 20) {
         return Err("exFAT: FAT too large".into());
     }
-    let fat = read_disk(map, store, base + fat_off * bps, fat_bytes)?;
+    let fat = read_disk(map, bk, base + fat_off * bps, fat_bytes)?;
     let fat_entry = |c: u64| -> u64 {
         let o = c as usize * 4;
         if o + 4 <= fat.len() {
@@ -569,7 +568,7 @@ fn exfat_free(map: &DiskMap, store: &ObjectStore, base: u64) -> Result<FsOut, St
         while (out.len() as u64) < len && c >= 2 && c < cluster_count + 2 && guard <= cluster_count {
             guard += 1;
             let want = (len - out.len() as u64).min(cluster);
-            let b = read_disk(map, store, cluster_off(c), want)?;
+            let b = read_disk(map, bk, cluster_off(c), want)?;
             out.extend_from_slice(&b);
             if out.len() as u64 >= len {
                 break;
@@ -626,30 +625,30 @@ fn exfat_free(map: &DiskMap, store: &ObjectStore, base: u64) -> Result<FsOut, St
 // ---------- orchestration ----------
 
 /// Detect the filesystem at `base` (whole disk or one partition).
-fn fs_at(map: &DiskMap, store: &ObjectStore, base: u64) -> Result<FsOut, String> {
-    if let Some(x) = ntfs_free(map, store, base)? {
+fn fs_at(map: &DiskMap, bk: &Backing, base: u64) -> Result<FsOut, String> {
+    if let Some(x) = ntfs_free(map, bk, base)? {
         return Ok(Some(x));
     }
-    if let Some(x) = exfat_free(map, store, base)? {
+    if let Some(x) = exfat_free(map, bk, base)? {
         return Ok(Some(x));
     }
-    if let Some(x) = fat_free(map, store, base)? {
+    if let Some(x) = fat_free(map, bk, base)? {
         return Ok(Some(x));
     }
-    if let Some(x) = ext_free(map, store, base)? {
+    if let Some(x) = ext_free(map, bk, base)? {
         return Ok(Some(x));
     }
     Ok(None)
 }
 
 /// Collect all trimmable free ranges of a disk image (absolute byte offsets).
-pub fn collect_free_ranges(map: &DiskMap, store: &ObjectStore) -> Result<(Vec<(u64, u64)>, Vec<(u64, String, u64)>, Vec<String>), String> {
-    let parts = parse_partitions(map, store)?;
+pub fn collect_free_ranges(map: &DiskMap, bk: &Backing) -> Result<(Vec<(u64, u64)>, Vec<(u64, String, u64)>, Vec<String>), String> {
+    let parts = parse_partitions(map, bk)?;
     let mut ranges: Vec<(u64, u64)> = Vec::new();
     let mut infos: Vec<(u64, String, u64)> = Vec::new();
     let mut warns: Vec<String> = Vec::new();
     if parts.is_empty() {
-        match fs_at(map, store, 0) {
+        match fs_at(map, bk, 0) {
             Ok(Some((fs, rs, w))) => {
                 let fb: u64 = rs.iter().map(|(a, b)| b - a).sum();
                 ranges.extend(rs);
@@ -661,7 +660,7 @@ pub fn collect_free_ranges(map: &DiskMap, store: &ObjectStore) -> Result<(Vec<(u
         }
     } else {
         for (off, _size) in parts {
-            match fs_at(map, store, off) {
+            match fs_at(map, bk, off) {
                 Ok(Some((fs, rs, w))) => {
                     let fb: u64 = rs.iter().map(|(a, b)| b - a).sum();
                     ranges.extend(rs.into_iter().map(|(a, b)| (a + off, b + off)));
@@ -702,7 +701,8 @@ impl Pool {
             _ => return Err(format!("disk{disk} is not a pool disk")),
         }
         let map = self.load_map(vmid, disk)?;
-        let (ranges, parts, warnings) = collect_free_ranges(&map, &self.objects)?;
+        let bk = self.backing();
+        let (ranges, parts, warnings) = collect_free_ranges(&map, &bk)?;
         let free_bytes: u64 = ranges.iter().map(|(a, b)| b - a).sum();
         let mut rep = TrimReport {
             free_bytes,
@@ -717,7 +717,7 @@ impl Pool {
         }
         let dir = self.vm_dir(vmid);
         {
-            let mut w = DeltaWriter::create(&dir, disk).map_err(|e| format!("delta create: {e}"))?;
+            let mut w = DeltaWriter::create_with(&dir, disk, self.is_flat()).map_err(|e| format!("delta create: {e}"))?;
             for (a, b) in &ranges {
                 let mut pos = *a;
                 while pos < *b {

@@ -6,8 +6,9 @@
 
 use super::cache::ChunkCache;
 use super::delta::{self, DeltaWriter, Overlay};
-use super::map::DiskMap;
+use super::map::{Backing, DiskMap};
 use super::object::ObjectStore;
+use super::seg::SegStore;
 use std::fs;
 use std::io::{self, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -69,14 +70,23 @@ pub struct LiveDisk {
     pub disk_idx: usize,
     pub map: DiskMap,
     store: ObjectStore,
+    segs: SegStore,
     dir: PathBuf,
     state: RwLock<LiveState>,
 }
 
 impl LiveDisk {
     /// Open a live delta segment for this disk and prepare the overlay.
-    pub fn new(export: String, disk_idx: usize, map: DiskMap, store: ObjectStore, vm_dir: PathBuf) -> io::Result<Arc<LiveDisk>> {
-        let writer = DeltaWriter::create(&vm_dir, disk_idx)?;
+    pub fn new(
+        export: String,
+        disk_idx: usize,
+        map: DiskMap,
+        store: ObjectStore,
+        segs: SegStore,
+        flat: bool,
+        vm_dir: PathBuf,
+    ) -> io::Result<Arc<LiveDisk>> {
+        let writer = DeltaWriter::create_with(&vm_dir, disk_idx, flat)?;
         let f = writer.file()?;
         let mut overlay = Overlay::new();
         overlay.files.push(f);
@@ -85,6 +95,7 @@ impl LiveDisk {
             disk_idx,
             map,
             store,
+            segs,
             dir: vm_dir,
             state: RwLock::new(LiveState { overlay, writer, cur_seg: 0 }),
         }))
@@ -96,7 +107,8 @@ impl LiveDisk {
 
     pub fn read(&self, off: u64, buf: &mut [u8], cache: &ChunkCache) -> Result<(), String> {
         let st = self.state.read().map_err(|_| "overlay lock poisoned".to_string())?;
-        delta::read_logical(&self.map, &self.store, Some(&st.overlay), off, buf, Some(cache))
+        let bk = Backing { objects: &self.store, segs: &self.segs };
+        delta::read_logical(&self.map, &bk, Some(&st.overlay), off, buf, Some(cache))
     }
 
     pub fn write(&self, off: u64, data: &[u8]) -> Result<(), String> {
@@ -120,9 +132,9 @@ impl LiveDisk {
             st.cur_seg = st.overlay.files.len() - 1;
             st.writer = nw;
         }
-        let data_off = st.writer.append_write(off, data).map_err(|e| e.to_string())?;
+        let (data_off, comp) = st.writer.append_write(off, data).map_err(|e| e.to_string())?;
         let seg = st.cur_seg;
-        st.overlay.put(off, len, false, seg, data_off);
+        st.overlay.put_rec(off, len, false, seg, data_off, comp);
         Ok(())
     }
 
@@ -724,7 +736,7 @@ mod tests {
         let (pool, dir) = setup("rw");
         let meta = test_vm(&pool);
         let map = pool.load_map(&meta.id, 0).unwrap();
-        let disk = LiveDisk::new("disk0".into(), 0, map.clone(), pool.objects.clone(), pool.vm_dir(&meta.id)).unwrap();
+        let disk = LiveDisk::new("disk0".into(), 0, map.clone(), pool.objects.clone(), pool.segs.clone(), false, pool.vm_dir(&meta.id)).unwrap();
         let sock = dir.join("run").join("test.nbd");
         let mut srv = NbdServer::start(sock.clone(), vec![disk.clone()]).unwrap();
 
@@ -760,7 +772,7 @@ mod tests {
         assert!(rep.new_objects > 0, "fold should have written objects");
         let map2 = pool.load_map(&meta.id, 0).unwrap();
         let mut buf = vec![0u8; 8192];
-        map2.read(&pool.objects, 65536, &mut buf).unwrap();
+        map2.read(&pool.backing(), 65536, &mut buf).unwrap();
         assert!(buf[..4096].iter().all(|&b| b == 0), "trimmed range must read zero after fold");
         assert_eq!(&buf[4096..4196], &pat[4096..4196]);
         assert_eq!(buf[4196..], pat[4196..]);
@@ -773,7 +785,7 @@ mod tests {
         let (pool, dir) = setup("oob");
         let meta = test_vm(&pool);
         let map = pool.load_map(&meta.id, 0).unwrap();
-        let disk = LiveDisk::new("disk0".into(), 0, map, pool.objects.clone(), pool.vm_dir(&meta.id)).unwrap();
+        let disk = LiveDisk::new("disk0".into(), 0, map, pool.objects.clone(), pool.segs.clone(), false, pool.vm_dir(&meta.id)).unwrap();
         let sock = dir.join("run").join("oob.nbd");
         let srv = NbdServer::start(sock.clone(), vec![disk]).unwrap();
         let mut c = TestClient::connect(&sock, "disk0");

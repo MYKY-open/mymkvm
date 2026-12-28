@@ -20,6 +20,7 @@ pub mod img;
 pub mod map;
 pub mod nbd;
 pub mod object;
+pub mod seg;
 pub mod snapshot;
 pub mod trim;
 
@@ -27,7 +28,7 @@ use crate::fsutil;
 use crate::paths::Paths;
 use crate::vm::{self, DiskKind, VmMeta};
 use chunker::CdcParams;
-use map::DiskMap;
+use map::{DiskMap, Extent as DiskMapExtent};
 use object::ObjectStore;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -88,6 +89,14 @@ pub struct Manifest {
     pub algo: String,
     pub generation: u64,
     pub created_unix: u64,
+    /// Storage mode chosen at pool creation: "chunked" (content-addressed, dedup) or
+    /// "flat" (append-only segment records, no dedup, ~1x writes — good for USB).
+    #[serde(default = "d_mode_chunked")]
+    pub mode: String,
+}
+
+fn d_mode_chunked() -> String {
+    "chunked".into()
 }
 
 #[derive(Clone)]
@@ -95,6 +104,7 @@ pub struct Pool {
     pub data_dir: PathBuf,
     pub root: PathBuf,
     pub objects: ObjectStore,
+    pub segs: seg::SegStore,
     pub manifest: Manifest,
 }
 
@@ -192,10 +202,17 @@ fn random_hex(n_bytes: usize) -> String {
 }
 
 impl Pool {
-    /// Open the pool at `data_dir/pool`, initializing directories + manifest if absent.
+    /// Open the pool at `data_dir/pool`, initializing directories + manifest if absent
+    /// (mode defaults to "chunked").
     pub fn open_or_init(data_dir: &Path) -> Result<Pool, String> {
+        Pool::open_or_init_mode(data_dir, None)
+    }
+
+    /// Like [`Pool::open_or_init`], but when the manifest does not exist yet the pool is
+    /// created with `mode` ("chunked" or "flat"; default "chunked").
+    pub fn open_or_init_mode(data_dir: &Path, mode: Option<&str>) -> Result<Pool, String> {
         let root = data_dir.join("pool");
-        for d in [root.clone(), root.join("objects"), root.join("vms"), root.join("tmp")] {
+        for d in [root.clone(), root.join("objects"), root.join("segments"), root.join("vms"), root.join("tmp")] {
             fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
         // clean temp leftovers anywhere under the pool (objects/<aa>/, vms/<vmid>/, snapshots/, ...)
@@ -205,6 +222,11 @@ impl Pool {
             let s = fs::read_to_string(&mpath).map_err(|e| format!("{}: {e}", mpath.display()))?;
             vm::from_toml::<Manifest>(&s).map_err(|e| format!("bad pool manifest: {e}"))?
         } else {
+            let mode = match mode.unwrap_or("chunked") {
+                "flat" => "flat",
+                "chunked" => "chunked",
+                other => return Err(format!("unknown pool mode '{other}' (use chunked|flat)")),
+            };
             let m = Manifest {
                 version: MANIFEST_VERSION,
                 pool_id: random_hex(8),
@@ -212,6 +234,7 @@ impl Pool {
                 algo: "zstd".into(),
                 generation: 0,
                 created_unix: now_unix(),
+                mode: mode.into(),
             };
             let s = vm::to_toml(&m)?;
             fsutil::atomic_write(&mpath, s.as_bytes()).map_err(|e| e.to_string())?;
@@ -221,12 +244,49 @@ impl Pool {
             return Err(format!("unsupported pool manifest version {}", manifest.version));
         }
         manifest.cdc.validate()?;
+        if manifest.mode != "chunked" && manifest.mode != "flat" {
+            return Err(format!("unknown pool mode '{}' in manifest", manifest.mode));
+        }
         let objects = ObjectStore::new(root.join("objects"));
-        Ok(Pool { data_dir: data_dir.to_path_buf(), root, objects, manifest })
+        let segs = seg::SegStore::new(root.join("segments"));
+        Ok(Pool { data_dir: data_dir.to_path_buf(), root, objects, segs, manifest })
     }
 
     pub fn from_paths(paths: &Paths) -> Result<Pool, String> {
         Pool::open_or_init(&paths.data)
+    }
+
+    /// True for append-only flat mode (no chunking/dedup, segments + compaction).
+    pub fn is_flat(&self) -> bool {
+        self.manifest.mode == "flat"
+    }
+
+    /// Backing used to resolve map extents to bytes.
+    pub fn backing(&self) -> map::Backing<'_> {
+        map::Backing { objects: &self.objects, segs: &self.segs }
+    }
+
+    pub fn segments_dir(&self) -> PathBuf {
+        self.root.join("segments")
+    }
+
+    /// Switch the storage mode of an empty pool (first-run choice). Refuses when the pool
+    /// already has VMs, objects or segments.
+    pub fn set_mode_if_empty(&mut self, mode: &str) -> Result<(), String> {
+        if mode != "chunked" && mode != "flat" {
+            return Err(format!("unknown pool mode '{mode}'"));
+        }
+        if !self.list_vms()?.is_empty() {
+            return Err("pool is not empty (has VMs) — mode can only be chosen for a fresh pool".into());
+        }
+        if !self.objects.list().is_empty() {
+            return Err("pool is not empty (has objects)".into());
+        }
+        if !self.segs.list().is_empty() {
+            return Err("pool is not empty (has segments)".into());
+        }
+        self.manifest.mode = mode.to_string();
+        self.write_manifest()
     }
 
     /// Reload manifest from disk (another handle may have bumped it), increment generation,
@@ -391,18 +451,51 @@ impl Pool {
 
     // ---------- stats ----------
 
-    /// Compute pool stats: referenced set from live maps + snapshot maps, object scan, delta
+    /// Compute pool stats: referenced set from live maps + snapshot maps, store scan, delta
     /// sizes, per-VM attribution and dedup/compression figures.
     pub fn stats(&self) -> Result<PoolStats, String> {
+        use std::collections::HashMap;
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        enum RefKey {
+            Obj(object::Hash),
+            Rec(u64, u64),
+        }
         let mut st = PoolStats::default();
         let vms = self.list_vms()?;
         st.vm_count = vms.len() as u64;
-        let mut sizes: std::collections::HashMap<object::Hash, u64> = std::collections::HashMap::new();
-        for (h, sz) in self.objects.list() {
-            sizes.insert(h, sz);
+        let mut sizes: HashMap<RefKey, u64> = HashMap::new();
+        let mut logical_by_key: HashMap<RefKey, u64> = HashMap::new();
+        if self.is_flat() {
+            let mut seg_total: u64 = 0;
+            let mut seg_rec_bytes: u64 = 0;
+            for (id, path, filesize) in self.segs.list() {
+                seg_total += filesize;
+                let (recs, _) = seg::scan_records(&path).map_err(|e| format!("scan {}: {e}", path.display()))?;
+                for (off, span, llen, zero) in recs {
+                    seg_rec_bytes += span;
+                    if !zero {
+                        let k = RefKey::Rec(id, off);
+                        sizes.insert(k, span);
+                        logical_by_key.insert(k, llen);
+                    }
+                }
+            }
+            st.objects_bytes = seg_total;
+            // bytes not part of any parsed record (torn tail / padding) are dead space
+            st.dead_bytes += seg_total.saturating_sub(seg_rec_bytes);
+        } else {
+            for (h, sz) in self.objects.list() {
+                sizes.insert(RefKey::Obj(h), sz);
+            }
+            st.objects_bytes = sizes.values().sum();
         }
-        // hash -> (raw length, distinct VM indices that reference it)
-        let mut refs: std::collections::HashMap<object::Hash, (u64, Vec<u32>)> = std::collections::HashMap::new();
+        let key_of = |e: &DiskMapExtent| -> RefKey {
+            match e.eref {
+                map::ExtentRef::Obj(h) => RefKey::Obj(h),
+                map::ExtentRef::Seg { seg: id, off, .. } => RefKey::Rec(id, off),
+            }
+        };
+        let mut refs: HashMap<RefKey, (u64, Vec<u32>)> = HashMap::new();
         let mut per: Vec<VmUsage> = Vec::with_capacity(vms.len());
         for (vi, m) in vms.iter().enumerate() {
             let mut u = VmUsage { vmid: m.id.clone(), name: m.name.clone(), ..Default::default() };
@@ -414,7 +507,7 @@ impl Pool {
                     for e in &map.extents {
                         u.referenced_raw += e.len;
                         st.referenced_raw_bytes += e.len;
-                        let ent = refs.entry(e.hash).or_insert((e.len, Vec::new()));
+                        let ent = refs.entry(key_of(e)).or_insert((e.len, Vec::new()));
                         if !ent.1.contains(&(vi as u32)) {
                             ent.1.push(vi as u32);
                         }
@@ -434,7 +527,7 @@ impl Pool {
                             if n.starts_with("disk") && n.ends_with(".map") {
                                 if let Ok(map) = DiskMap::read_file(&fe.path()) {
                                     for e in &map.extents {
-                                        let ent = refs.entry(e.hash).or_insert((e.len, Vec::new()));
+                                        let ent = refs.entry(key_of(e)).or_insert((e.len, Vec::new()));
                                         if !ent.1.contains(&(vi as u32)) {
                                             ent.1.push(vi as u32);
                                         }
@@ -447,13 +540,14 @@ impl Pool {
             }
             per.push(u);
         }
-        // per-object attribution: exclusive -> owner, shared -> split (remainder to first)
-        for (h, (raw, users)) in &refs {
-            st.unique_raw_bytes += *raw;
-            let sz = sizes.get(h).copied().unwrap_or(0);
+        // attribution: exclusive -> owner, shared -> split (remainder to first)
+        for (k, (raw, users)) in &refs {
+            let logical = logical_by_key.get(k).copied().unwrap_or(*raw);
+            st.unique_raw_bytes += logical;
+            let sz = sizes.get(k).copied().unwrap_or(0);
             for &vi in users {
                 if let Some(u) = per.get_mut(vi as usize) {
-                    u.unique_raw += *raw;
+                    u.unique_raw += logical;
                 }
             }
             let n = users.len();
@@ -474,13 +568,12 @@ impl Pool {
                 }
             }
         }
-        // object scan: totals + dead (unreferenced)
-        for (h, size) in &sizes {
+        // dead items: stored items referenced by no map
+        for (k, sz) in &sizes {
             st.object_count += 1;
-            st.objects_bytes += *size;
-            if !refs.contains_key(h) {
+            if !refs.contains_key(k) {
                 st.dead_count += 1;
-                st.dead_bytes += *size;
+                st.dead_bytes += *sz;
             }
         }
         st.physical = st.objects_bytes + st.delta_bytes;
@@ -505,7 +598,7 @@ impl Pool {
         for d in Pool::pool_disks(&meta) {
             let map = self.load_map(vmid, d)?;
             let export = format!("disk{d}");
-            let ld = nbd::LiveDisk::new(export, d, map, self.objects.clone(), self.vm_dir(vmid))
+            let ld = nbd::LiveDisk::new(export, d, map, self.objects.clone(), self.segs.clone(), self.is_flat(), self.vm_dir(vmid))
                 .map_err(|e| format!("open live delta for disk{d}: {e}"))?;
             disks.push(ld);
         }

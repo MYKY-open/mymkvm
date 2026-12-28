@@ -44,7 +44,7 @@ fn pattern(len: usize, seed: u8) -> Vec<u8> {
 fn read_disk(pool: &Pool, vmid: &str, disk: usize, off: u64, len: usize) -> Vec<u8> {
     let map = pool.load_map(vmid, disk).unwrap();
     let mut buf = vec![0u8; len];
-    map.read(&pool.objects, off, &mut buf).unwrap();
+    map.read(&pool.backing(), off, &mut buf).unwrap();
     buf
 }
 
@@ -415,7 +415,7 @@ fn pool_put_raw(pool: &Pool, vmid: &str, bytes: &[u8]) {
 fn pool_get_raw(pool: &Pool, vmid: &str) -> Vec<u8> {
     let map = pool.load_map(vmid, 0).unwrap();
     let mut buf = vec![0u8; map.size as usize];
-    map.read(&pool.objects, 0, &mut buf).unwrap();
+    map.read(&pool.backing(), 0, &mut buf).unwrap();
     buf
 }
 
@@ -757,4 +757,257 @@ fn stats_breakdown_and_dedup_accounting() {
     // attribution adds up exactly: exclusive + shared split across VMs
     let sum: u64 = st.per_vm.iter().map(|v| v.physical).sum();
     assert_eq!(sum, st.exclusive_bytes + st.shared_bytes, "attribution must add up");
+}
+
+// ---------- flat pool mode (append-only segments, no dedup, ~1x writes) ----------
+
+fn setup_flat(name: &str) -> (Paths, Pool) {
+    let d = std::env::temp_dir().join(format!("mymkvm-it-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    let p = Paths::from_data(&d);
+    p.create_all().unwrap();
+    let pool = Pool::open_or_init_mode(&p.data, Some("flat")).unwrap();
+    (p, pool)
+}
+
+fn rand_bytes(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed | 1;
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        for b in (x >> 32).to_le_bytes() {
+            if out.len() < len {
+                out.push(b);
+            }
+        }
+    }
+    out
+}
+
+use mymkvm::pool::map::ExtentRef;
+
+#[test]
+fn flat_live_write_fold_compress_and_compaction() {
+    let (_p, pool) = setup_flat("flat1");
+    let vmid = "f1a70001";
+    let _m = mkvm(&pool, vmid, 16);
+    let comp = vec![0x41u8; 2 << 20];
+    let rand = rand_bytes(1 << 20, 0x1234_5678_9abc_def0);
+    {
+        let live = pool.start_live(vmid).unwrap();
+        let ld = live.disks[0].clone();
+        ld.write(0, &comp).unwrap();
+        ld.write(2 << 20, &rand).unwrap();
+        ld.write(3 << 20, &vec![0u8; 4096]).unwrap(); // all-zero -> not stored
+        // live read-back through the overlay (compressed records)
+        let cache = mymkvm::pool::cache::ChunkCache::new(1 << 20);
+        let mut b = vec![0u8; 8192];
+        ld.read(100, &mut b, &cache).unwrap();
+        assert!(b.iter().all(|&x| x == 0x41));
+        ld.read((2 << 20) + 4096, &mut b[..4096], &cache).unwrap();
+        assert_eq!(&b[..4096], &rand[4096..8192]);
+        drop(ld);
+        live.stop(); // crash-style: fold happens below
+    }
+    assert!(pool.has_deltas(vmid, 0));
+    let rep = pool.fold_vm(vmid).unwrap();
+    assert_eq!(rep.disks.len(), 1);
+    assert!(!pool.has_deltas(vmid, 0), "deltas must be consumed");
+    let map = pool.load_map(vmid, 0).unwrap();
+    assert!(map.extents.iter().all(|e| matches!(e.eref, ExtentRef::Seg { .. })), "flat map must reference segments");
+    let seg_bytes: u64 = pool.segs.list().iter().map(|(_, _, s)| *s).sum();
+    // 2 MiB of 0x41 compresses to ~nothing, 1 MiB random stays ~1 MiB -> far below the 3 MiB written
+    assert!(seg_bytes < (2 << 20), "segment bytes {seg_bytes} should be much smaller than 3 MiB written");
+
+    let mut got = vec![0u8; 16 << 20];
+    map.read(&pool.backing(), 0, &mut got).unwrap();
+    assert_eq!(&got[..2 << 20], &comp[..]);
+    assert_eq!(&got[2 << 20..3 << 20], &rand[..]);
+    assert!(got[3 << 20..].iter().all(|&v| v == 0));
+
+    let st = pool.stats().unwrap();
+    assert!((st.dedup_ratio() - 1.0).abs() < 0.05, "flat has no dedup: {}", st.dedup_ratio());
+    assert!(st.compression_ratio() > 1.5, "compression {}", st.compression_ratio());
+
+    // overwrite a slice in the middle of the first record -> split extents, new record appended
+    let patch = vec![0x42u8; 64 * 1024];
+    {
+        let live = pool.start_live(vmid).unwrap();
+        let ld = live.disks[0].clone();
+        ld.write(8192, &patch).unwrap();
+        drop(ld);
+        live.stop();
+    }
+    pool.fold_vm(vmid).unwrap();
+    let map2 = pool.load_map(vmid, 0).unwrap();
+    let mut got2 = vec![0u8; 16 << 20];
+    map2.read(&pool.backing(), 0, &mut got2).unwrap();
+    assert_eq!(&got2[8192..8192 + patch.len()], &patch[..]);
+    assert_eq!(&got2[..8192], &comp[..8192]);
+    assert_eq!(&got2[8192 + patch.len()..2 << 20], &comp[8192 + patch.len()..2 << 20]);
+
+    // overwrite the whole 1 MiB random region -> the first random record becomes dead; compaction frees it
+    let rand2 = rand_bytes(1 << 20, 0xfeed_face_dead_beef);
+    {
+        let live = pool.start_live(vmid).unwrap();
+        let ld = live.disks[0].clone();
+        ld.write(2 << 20, &rand2).unwrap();
+        drop(ld);
+        live.stop();
+    }
+    pool.fold_vm(vmid).unwrap();
+    let before: u64 = pool.segs.list().iter().map(|(_, _, s)| *s).sum();
+    let g = pool.gc().unwrap();
+    assert!(g.swept_bytes > 0, "compaction should free the dead record");
+    let after: u64 = pool.segs.list().iter().map(|(_, _, s)| *s).sum();
+    assert!(after < before, "segment bytes {before} -> {after}");
+    let map3 = pool.load_map(vmid, 0).unwrap();
+    let mut got3 = vec![0u8; 16 << 20];
+    map3.read(&pool.backing(), 0, &mut got3).unwrap();
+    assert_eq!(&got3[2 << 20..3 << 20], &rand2[..]);
+    assert_eq!(&got3[8192..8192 + patch.len()], &patch[..]);
+}
+
+#[test]
+fn flat_snapshot_rollback_and_compaction_pins() {
+    let (_p, pool) = setup_flat("flat2");
+    let vmid = "f1a70002";
+    let _m = mkvm(&pool, vmid, 8);
+    let a = rand_bytes(1 << 20, 11);
+    let b = rand_bytes(256 * 1024, 22);
+    {
+        let live = pool.start_live(vmid).unwrap();
+        live.disks[0].write(0, &a).unwrap();
+        live.stop();
+    }
+    pool.fold_vm(vmid).unwrap();
+    pool.snapshot_create(vmid, "base").unwrap();
+    {
+        let live = pool.start_live(vmid).unwrap();
+        live.disks[0].write(0, &b).unwrap();
+        live.stop();
+    }
+    pool.fold_vm(vmid).unwrap();
+    let read0 = |pool: &Pool| {
+        let mut got = vec![0u8; 1 << 20];
+        pool.load_map(vmid, 0).unwrap().read(&pool.backing(), 0, &mut got).unwrap();
+        got
+    };
+    let now = read0(&pool);
+    assert_eq!(&now[..b.len()], &b[..]);
+    assert_eq!(&now[b.len()..], &a[b.len()..]);
+    // compaction must keep snapshot-referenced records alive
+    pool.gc().unwrap();
+    let after_gc = read0(&pool);
+    assert_eq!(&after_gc[..b.len()], &b[..]);
+    // rollback restores the snapshot content (a) and old record is still readable
+    pool.snapshot_rollback(vmid, "base").unwrap();
+    let rolled = read0(&pool);
+    assert_eq!(&rolled[..], &a[..]);
+    // a later compaction can now drop the no-longer referenced b record
+    let g = pool.gc().unwrap();
+    let _ = g;
+    let rolled2 = read0(&pool);
+    assert_eq!(&rolled2[..], &a[..]);
+}
+
+#[test]
+fn flat_import_export_resize_and_clone() {
+    let (_p, pool) = setup_flat("flat3");
+    let vmid = "f1a70003";
+    let _m = mkvm(&pool, vmid, 8);
+    let data = rand_bytes(3 << 20, 33);
+    let imp = pool.import_raw_reader(vmid, 0, &mut data.as_slice()).unwrap();
+    assert!(imp.size >= 3 << 20);
+    let mut got = vec![0u8; 8 << 20];
+    pool.load_map(vmid, 0).unwrap().read(&pool.backing(), 0, &mut got).unwrap();
+    assert_eq!(&got[..3 << 20], &data[..]);
+    assert!(got[3 << 20..].iter().all(|&x| x == 0));
+    // export raw to a file
+    let out = std::env::temp_dir().join(format!("mymkvm-flat-export-{}.raw", std::process::id()));
+    let _ = fs::remove_file(&out);
+    let size = pool.export_disk(vmid, 0, &out, false, std::path::Path::new("qemu-img")).unwrap();
+    assert_eq!(size, 8 << 20);
+    assert_eq!(&fs::read(&out).unwrap()[..3 << 20], &data[..]);
+    let _ = fs::remove_file(&out);
+    // grow: instant
+    match pool.resize_disk(vmid, 0, 16 << 20).unwrap() {
+        ResizeOutcome::Grown { from, to } => {
+            assert_eq!((from, to), (8 << 20, 16 << 20));
+        }
+        _ => panic!("expected Grown"),
+    }
+    // shrink: flat repack into fresh segments, data preserved
+    match pool.resize_disk(vmid, 0, 2 << 20).unwrap() {
+        ResizeOutcome::Repacked { from, to, objects_written } => {
+            assert_eq!((from, to), (16 << 20, 2 << 20));
+            assert!(objects_written > 0);
+        }
+        _ => panic!("expected Repacked"),
+    }
+    let mut got = vec![0u8; 2 << 20];
+    pool.load_map(vmid, 0).unwrap().read(&pool.backing(), 0, &mut got).unwrap();
+    assert_eq!(&got[..], &data[..2 << 20]);
+    // snapshot clone shares records with the source VM
+    pool.snapshot_create(vmid, "s").unwrap();
+    let newm = pool.snapshot_clone(vmid, "s", "f1a70004", "clone").unwrap();
+    assert_eq!(newm.id, "f1a70004");
+    let mut gotc = vec![0u8; 2 << 20];
+    pool.load_map("f1a70004", 0).unwrap().read(&pool.backing(), 0, &mut gotc).unwrap();
+    assert_eq!(gotc, got);
+    let st = pool.stats().unwrap();
+    assert!(st.shared_bytes > 0, "clone shares records with the source VM");
+    pool.gc().unwrap();
+    let mut gotc2 = vec![0u8; 2 << 20];
+    pool.load_map("f1a70004", 0).unwrap().read(&pool.backing(), 0, &mut gotc2).unwrap();
+    assert_eq!(gotc2, got);
+}
+
+#[test]
+fn flat_crash_leftover_deltas_fold_on_next_start() {
+    let (_p, pool) = setup_flat("flat4");
+    let vmid = "f1a70005";
+    let _m = mkvm(&pool, vmid, 8);
+    let data = rand_bytes(64 * 1024, 44);
+    {
+        let live = pool.start_live(vmid).unwrap();
+        live.disks[0].write(0, &data).unwrap();
+        // crash: no fold
+        live.stop();
+    }
+    assert!(pool.has_deltas(vmid, 0));
+    // next boot folds leftovers before serving
+    let live = pool.start_live(vmid).unwrap();
+    // leftover delta was folded into a segment on start (fresh empty delta replaces it)
+    let cache = mymkvm::pool::cache::ChunkCache::new(1 << 20);
+    let mut b = vec![0u8; data.len()];
+    live.disks[0].read(0, &mut b, &cache).unwrap();
+    assert_eq!(b, data);
+    live.stop();
+    pool.fold_vm(vmid).unwrap();
+    let mut got = vec![0u8; 8 << 20];
+    pool.load_map(vmid, 0).unwrap().read(&pool.backing(), 0, &mut got).unwrap();
+    assert_eq!(&got[..data.len()], &data[..]);
+    assert!(got[data.len()..].iter().all(|&x| x == 0));
+}
+
+#[test]
+fn set_mode_only_when_empty() {
+    let d = std::env::temp_dir().join(format!("mymkvm-it-mode-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    let p = Paths::from_data(&d);
+    p.create_all().unwrap();
+    let mut pool = Pool::open_or_init(&p.data).unwrap();
+    assert_eq!(pool.manifest.mode, "chunked");
+    pool.set_mode_if_empty("flat").unwrap();
+    assert!(pool.is_flat());
+    // reload from disk keeps the chosen mode
+    let pool2 = Pool::open_or_init(&p.data).unwrap();
+    assert_eq!(pool2.manifest.mode, "flat");
+    mkvm(&pool2, "aaaa0090", 8);
+    let mut pool3 = pool2.clone();
+    assert!(pool3.set_mode_if_empty("chunked").is_err(), "non-empty pool must refuse mode change");
+    let _ = fs::remove_dir_all(&d);
 }

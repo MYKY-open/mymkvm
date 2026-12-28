@@ -114,7 +114,7 @@ impl Pool {
             let mut pos = 0u64;
             while pos < map.size {
                 let n = ((map.size - pos) as usize).min(buf.len());
-                map.read(&self.objects, pos, &mut buf[..n]).map_err(|e| e.to_string())?;
+                map.read(&self.backing(), pos, &mut buf[..n]).map_err(|e| e.to_string())?;
                 w.write_all(&buf[..n]).map_err(|e| e.to_string())?;
                 pos += n as u64;
             }
