@@ -512,9 +512,11 @@ mod tests {
         assert!(s.contains("-m 2048M"));
         assert!(s.contains("-display sdl"));
         assert!(s.contains("nbd+unix:///disk0?socket="));
-        assert!(s.contains("virtio-blk-pci,drive=d0,bootindex=1"));
+        // x86 defaults avoid virtio (no guest drivers needed): SATA disk + e1000e NIC
+        assert!(s.contains("ide-hd,drive=d0,bus=ide.0,bootindex=1"), "{s}");
+        assert!(s.contains("e1000e,netdev=n0,mac=52:54:00:"), "{s}");
+        assert!(!s.contains("virtio-blk") && !s.contains("virtio-net"), "{s}");
         assert!(s.contains("hostfwd=tcp::2222-:22"));
-        assert!(s.contains("virtio-net-pci,netdev=n0,mac=52:54:00:"));
         assert!(s.contains("-qmp unix:"));
         // guest agent channel is off by default
         assert!(!s.contains("org.qemu.guest_agent.0"));
@@ -569,12 +571,12 @@ mod tests {
         assert!(s.contains("-audiodev sdl,id=snd0"));
         assert!(s.contains("hda-duplex,audiodev=snd0"));
         assert!(s.contains(&format!("-serial file:{}", p.logs().join("55667788-serial.log").display())));
-        assert!(s.contains("ide-cd,drive=cd0,bus=ide.0,bootindex=0"), "x86 cdrom goes on IDE: {s}");
+        assert!(s.contains("ide-cd,drive=cd0,bus=ide.2,bootindex=0"), "x86 cdrom goes on IDE (after 2 sata disks): {s}");
         assert!(!s.contains("usb-storage"));
         assert!(s.contains("format=qcow2"));
-        assert!(s.contains("virtio-blk-pci,drive=d1"));
+        assert!(s.contains("ide-hd,drive=d1,bus=ide.1,bootindex=4"), "{s}");
         // disk0 must not claim bootindex=1 when cdrom boots first
-        assert!(s.contains("virtio-blk-pci,drive=d0,bootindex=3"));
+        assert!(s.contains("ide-hd,drive=d0,bus=ide.0,bootindex=3"), "{s}");
         assert!(s.contains("-accel tcg"));
         assert!(s.contains("-cpu max"));
         let _ = std::fs::remove_dir_all(&d);
@@ -706,18 +708,47 @@ mod tests {
     }
 
     #[test]
+    fn defaults_avoid_virtio_drivers() {
+        let (p, d) = paths("defaults");
+        std::fs::write(p.qemu_inst().join("bin").join("qemu-system-riscv64"), "#!/bin/true\n").unwrap();
+        let fw = p.firmware().join("riscv64");
+        std::fs::create_dir_all(&fw).unwrap();
+        std::fs::write(fw.join("code.fd"), b"CODE").unwrap();
+        std::fs::write(fw.join("vars.fd"), b"VARS").unwrap();
+        // x86: no virtio by default (SATA disk + e1000e NIC)
+        let mut x = VmMeta::new_default("aa11cc01".into(), "x".into(), "x86_64".into());
+        assert_eq!(x.disk_bus, "sata");
+        assert_eq!(x.nic_model, "e1000e");
+        x.disks = vec![fake_disk(&p, "ee000001")];
+        let cx = ctx(&p, &x.id, true);
+        let sx = build_argv(&p, &x, &cx).unwrap().join(" ");
+        assert!(sx.contains("ide-hd,drive=d0") && sx.contains("e1000e,netdev=n0"), "{sx}");
+        assert!(!sx.contains("virtio-blk") && !sx.contains("virtio-net"), "{sx}");
+        // non-x86: no SATA controller available -> virtio-blk device stays, NIC still e1000e
+        let mut r = VmMeta::new_default("aa11cc02".into(), "r".into(), "riscv64".into());
+        assert_eq!(r.disk_bus, "virtio");
+        assert_eq!(r.nic_model, "e1000e");
+        r.disks = vec![fake_disk(&p, "ee000002")];
+        let cr = ctx(&p, &r.id, false);
+        let sr = build_argv(&p, &r, &cr).unwrap().join(" ");
+        assert!(sr.contains("virtio-blk-pci,drive=d0"), "{sr}");
+        assert!(sr.contains("e1000e,netdev=n0"), "{sr}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn nic_model_usb_and_extra_args() {
         let (p, d) = paths("extras");
         let mut m = VmMeta::new_default("ccdd1122".into(), "x".into(), "x86_64".into());
         let c = ctx(&p, &m.id, false);
-        // default = virtio-net-pci, no xhci unless needed
-        let s = build_argv(&p, &m, &c).unwrap().join(" ");
-        assert!(s.contains("virtio-net-pci,netdev=n0"));
-        assert!(!s.contains("qemu-xhci"));
-        // windows-style NIC
-        m.nic_model = "e1000e".into();
+        // default = e1000e (in-box guest drivers), no xhci unless needed
         let s = build_argv(&p, &m, &c).unwrap().join(" ");
         assert!(s.contains("e1000e,netdev=n0"), "{s}");
+        assert!(!s.contains("qemu-xhci"));
+        // virtio-net is opt-in
+        m.nic_model = "virtio".into();
+        let s = build_argv(&p, &m, &c).unwrap().join(" ");
+        assert!(s.contains("virtio-net-pci,netdev=n0"), "{s}");
         // usb passthrough -> xhci + usb-host
         m.usb_hosts.push("046d:c52b".into());
         m.extra_args.push("-no-reboot".into());

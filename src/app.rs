@@ -166,8 +166,9 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         let prefs = preflight::load_prefs(&paths);
         let recipe = recipe::read_recipe(&paths);
-        let build_arches = recipe.as_ref().map(|r| r.arches.clone()).unwrap_or_else(|| vec!["x86_64".into(), "aarch64".into()]);
-        let arches_for_pre: Vec<String> = build_arches.clone();
+        // no guest arch is preselected: the user must tick what to build
+        let build_arches: Vec<String> = Vec::new();
+        let arches_for_pre: Vec<String> = recipe.as_ref().map(|r| r.arches.clone()).unwrap_or_default();
         let preflight = preflight::run_checks(&paths, &arches_for_pre);
         let firmware_state = firmware::read_state(&paths);
         let build_opts = build::load_options(&paths);
@@ -1021,8 +1022,8 @@ impl App {
                                 egui::ComboBox::from_id_salt("disk_bus_combo")
                                     .selected_text(disk_bus_label(&d.disk_bus))
                                     .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut d.disk_bus, "sata".into(), "SATA/AHCI — works out-of-the-box (default on x86)");
                                         ui.selectable_value(&mut d.disk_bus, "virtio".into(), "virtio-blk — fast, needs guest drivers");
-                                        ui.selectable_value(&mut d.disk_bus, "sata".into(), "SATA/AHCI — works out-of-the-box in Win7/Vista");
                                     });
                             });
                             if d.disk_bus == "sata" && !matches!(d.arch.as_str(), "x86_64" | "i386") {
@@ -1078,10 +1079,10 @@ impl App {
                                 egui::ComboBox::from_id_salt("nic_combo")
                                     .selected_text(nic_model_label(&d.nic_model))
                                     .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut d.nic_model, "virtio".into(), "virtio-net — fastest, needs guest drivers");
-                                        ui.selectable_value(&mut d.nic_model, "e1000e".into(), "e1000e — Windows inbox driver");
+                                        ui.selectable_value(&mut d.nic_model, "e1000e".into(), "e1000e — inbox driver everywhere (default)");
                                         ui.selectable_value(&mut d.nic_model, "e1000".into(), "e1000 — legacy Intel");
                                         ui.selectable_value(&mut d.nic_model, "rtl8139".into(), "rtl8139 — legacy, slowest");
+                                        ui.selectable_value(&mut d.nic_model, "virtio".into(), "virtio-net — fastest, needs guest drivers");
                                     });
                             });
                             if d.nic_model == "virtio" {
@@ -1877,6 +1878,9 @@ impl App {
                 }
             }
         });
+        if self.build_arches.is_empty() && !self.building {
+            ui.colored_label(egui::Color32::from_rgb(240, 200, 120), "pick at least one guest arch to build");
+        }
         ui.horizontal(|ui| {
             ui.label("Compiler:");
             let mut changed = false;
@@ -1913,7 +1917,11 @@ impl App {
             ui.small("-O3 always on; -march=native off = portable binary; applies on next Build/Update");
         });
         ui.horizontal(|ui| {
-            if ui.add_enabled(!self.building, egui::Button::new("Build / Update QEMU")).clicked() {
+            if ui
+                .add_enabled(!self.building && !self.build_arches.is_empty(), egui::Button::new("Build / Update QEMU"))
+                .on_disabled_hover_text("select guest arches first")
+                .clicked()
+            {
                 self.start_build();
             }
             if self.building {

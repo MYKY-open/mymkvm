@@ -11,7 +11,7 @@ const USAGE: &str = "mymkvm — rootless QEMU VM manager with a content-addresse
 
 USAGE:
   mymkvm [--data-dir DIR]                 launch the GUI (data dir defaults to <binary dir>/data)
-  mymkvm build-qemu [--ref latest|main] [--arches aarch64,x86_64]
+  mymkvm build-qemu --arches aarch64,x86_64 [--ref latest|main]
                     [--compiler auto|gcc|clang] [--no-lto] [--no-native] [--keep-source]
                     [--rebuild]   rebuild the pinned recipe as-is (re-applies source patches)
   mymkvm fetch-firmware                   fetch pinned prebuilt edk2 blobs
@@ -129,8 +129,9 @@ fn cmd_build_qemu(paths: &Paths, rest: &[String]) -> i32 {
             return 1;
         }
     }
-    if arches.is_empty() {
-        arches = vec!["x86_64".into(), "aarch64".into()];
+    if arches.is_empty() && !rebuild {
+        eprintln!("choose the guest arches to build, e.g. --arches x86_64,aarch64");
+        return 2;
     }
     let log = |s: String| {
         println!("{s}");

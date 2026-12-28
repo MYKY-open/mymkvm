@@ -161,11 +161,14 @@ pub struct VmMeta {
 fn default_firmware() -> String {
     "auto".into()
 }
+/// Default disk controller: SATA/AHCI on x86 (in-box driver in every guest, incl. Win7/Vista);
+/// virtio elsewhere (the only controller offered for non-x86 machines).
 fn default_disk_bus() -> String {
-    "virtio".into()
+    "sata".into()
 }
+/// Default NIC: e1000e (in-box drivers in Windows/Linux/BSD); virtio-net is opt-in.
 fn default_nic_model() -> String {
-    "virtio".into()
+    "e1000e".into()
 }
 fn default_disk_flush() -> String {
     "safe".into()
@@ -204,6 +207,7 @@ impl VmMeta {
     /// New VM defaults: one vCPU per host physical core, 2 GiB RAM, 20 GiB pool disk.
     pub fn new_default(id: String, name: String, arch: String) -> VmMeta {
         let cores = host_cpu_topology().0.clamp(1, 64) as u32;
+        let disk_bus = if matches!(arch.as_str(), "x86_64" | "i386") { default_disk_bus() } else { "virtio".to_string() };
         VmMeta {
             id,
             name,
@@ -213,7 +217,7 @@ impl VmMeta {
             ram_mb: 2048,
             vcpus: cores,
             firmware: default_firmware(),
-            disk_bus: default_disk_bus(),
+            disk_bus,
             disk_flush: default_disk_flush(),
             nic_model: default_nic_model(),
             usb_hosts: Vec::new(),
@@ -488,6 +492,12 @@ mod tests {
         assert!(m.pin_vcpus);
         assert_eq!(m.ram_mb, 2048);
         assert!(m.disks.is_empty(), "new VMs start without disks (attach pool disks explicitly)");
+        // no virtio drivers needed by default on x86: SATA disk + e1000e NIC
+        assert_eq!(m.disk_bus, "sata");
+        assert_eq!(m.nic_model, "e1000e");
+        let r = VmMeta::new_default("id2".into(), "n2".into(), "riscv64".into());
+        assert_eq!(r.disk_bus, "virtio", "non-x86 has no SATA controller");
+        assert_eq!(r.nic_model, "e1000e");
         assert!(!m.audio);
         assert!(!m.serial);
         assert_eq!(m.firmware, "auto");
