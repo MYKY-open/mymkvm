@@ -9,6 +9,7 @@ No root, no libvirt, no daemons — everything lives in one data directory next 
 ## Features
 
 **Pool & disks**
+- Pool tab charts: per-VM pool usage bars (attributed compressed bytes, hover for logical/unique/referenced), object-store composition (exclusive / shared / dead), dedup and compression ratios
 - Content-addressed chunk pool (FastCDC 8K/64K/256K, BLAKE3 ids, zstd) shared by all VMs — cross-VM dedup, compression, per-VM extent maps
 - Live VM writes go to append-only delta logs; **fold** replays + re-chunks on VM stop (parallel object workers, single `syncfs` commit)
 - **Snapshots** (create / rollback / clone / delete), grow (instant) and shrink (full repack), raw/qcow2 **import/export**

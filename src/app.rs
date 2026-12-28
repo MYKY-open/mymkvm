@@ -1422,7 +1422,7 @@ impl App {
             );
             ui.end_row();
             ui.label("Objects");
-            ui.label(format!("{} total, {} live bytes raw", st.object_count, fmt_bytes(st.live_raw_bytes)));
+            ui.label(format!("{} total, {} unique raw", st.object_count, fmt_bytes(st.unique_raw_bytes)));
             ui.end_row();
             ui.label("VMs");
             ui.label(st.vm_count.to_string());
@@ -1460,6 +1460,103 @@ impl App {
             }
             ui.small("skipped automatically while another VM is running");
         });
+        ui.separator();
+        ui.strong("Pool usage per VM");
+        {
+            const COLORS: [egui::Color32; 8] = [
+                egui::Color32::from_rgb(86, 156, 214),
+                egui::Color32::from_rgb(106, 190, 126),
+                egui::Color32::from_rgb(220, 160, 90),
+                egui::Color32::from_rgb(180, 120, 220),
+                egui::Color32::from_rgb(220, 110, 130),
+                egui::Color32::from_rgb(110, 190, 200),
+                egui::Color32::from_rgb(200, 200, 100),
+                egui::Color32::from_rgb(150, 150, 160),
+            ];
+            let max_phys = st.per_vm.iter().map(|v| v.physical).max().unwrap_or(0).max(1);
+            if st.per_vm.is_empty() {
+                ui.small("no VMs");
+            }
+            for (i, v) in st.per_vm.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [190.0, 18.0],
+                        egui::Label::new(format!("{}  ({})", v.name, v.vmid)).truncate(),
+                    );
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(340.0, 14.0), egui::Sense::hover());
+                    let painter = ui.painter_at(rect);
+                    painter.rect_filled(rect, 2.0, egui::Color32::from_rgb(36, 36, 42));
+                    let frac = (v.physical as f64 / max_phys as f64).clamp(0.0, 1.0) as f32;
+                    if v.physical > 0 {
+                        let fill = egui::Rect::from_min_size(
+                            rect.min,
+                            egui::vec2((rect.width() * frac).max(2.0), rect.height()),
+                        );
+                        painter.rect_filled(fill, 2.0, COLORS[i % COLORS.len()]);
+                    }
+                    resp.on_hover_text(format!(
+                        "pool bytes (attributed): {}\nunique raw: {}\nthrough map (with repeats): {}\nlogical disk: {}\n{} disk(s), {} snapshot(s)",
+                        fmt_bytes(v.physical),
+                        fmt_bytes(v.unique_raw),
+                        fmt_bytes(v.referenced_raw),
+                        fmt_bytes(v.logical),
+                        v.disks,
+                        v.snapshots
+                    ));
+                    ui.small(format!("{} pool · {} logical", fmt_bytes(v.physical), fmt_bytes(v.logical)));
+                });
+            }
+            ui.add_space(6.0);
+            // stacked composition of the object store
+            let total = st.objects_bytes.max(1) as f64;
+            ui.horizontal(|ui| {
+                ui.label("Objects:");
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(340.0, 16.0), egui::Sense::hover());
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, 2.0, egui::Color32::from_rgb(36, 36, 42));
+                let mut x = rect.min.x;
+                let segs = [
+                    (st.exclusive_bytes, egui::Color32::from_rgb(86, 156, 214)),
+                    (st.shared_bytes, egui::Color32::from_rgb(106, 190, 126)),
+                    (st.dead_bytes, egui::Color32::from_rgb(220, 90, 90)),
+                ];
+                for (bytes, col) in segs {
+                    let w = (bytes as f64 / total * rect.width() as f64) as f32;
+                    if w > 0.0 {
+                        painter.rect_filled(
+                            egui::Rect::from_min_size(egui::pos2(x, rect.min.y), egui::vec2(w, rect.height())),
+                            1.0,
+                            col,
+                        );
+                        x += w;
+                    }
+                }
+                resp.on_hover_text(format!(
+                    "exclusive {} · shared {} · dead {}",
+                    fmt_bytes(st.exclusive_bytes),
+                    fmt_bytes(st.shared_bytes),
+                    fmt_bytes(st.dead_bytes)
+                ));
+                ui.colored_label(egui::Color32::from_rgb(86, 156, 214), format!("exclusive {}", fmt_bytes(st.exclusive_bytes)));
+                ui.colored_label(egui::Color32::from_rgb(106, 190, 126), format!("shared {}", fmt_bytes(st.shared_bytes)));
+                ui.colored_label(egui::Color32::from_rgb(220, 90, 90), format!("dead {}", fmt_bytes(st.dead_bytes)));
+            });
+            ui.horizontal(|ui| {
+                ui.label(format!("Dedup {:.2}x", st.dedup_ratio()));
+                ui.small(format!(
+                    "({} through maps -> {} unique)",
+                    fmt_bytes(st.referenced_raw_bytes),
+                    fmt_bytes(st.unique_raw_bytes)
+                ));
+                ui.separator();
+                ui.label(format!("Compression {:.2}x", st.compression_ratio()));
+                ui.small(format!(
+                    "({} unique -> {} stored)",
+                    fmt_bytes(st.unique_raw_bytes),
+                    fmt_bytes(st.objects_bytes.saturating_sub(st.dead_bytes))
+                ));
+            });
+        }
         ui.separator();
         ui.strong("Per-disk maps");
         egui::ScrollArea::vertical().show(ui, |ui| {

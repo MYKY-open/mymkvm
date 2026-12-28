@@ -30,7 +30,6 @@ use chunker::CdcParams;
 use map::DiskMap;
 use object::ObjectStore;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -114,11 +113,53 @@ pub struct PoolStats {
     pub object_count: u64,
     pub dead_count: u64,
     pub vm_count: u64,
-    /// Uncompressed bytes of referenced objects (for the dedup+compression ratio).
+    /// Uncompressed bytes of unique referenced objects (for the dedup+compression ratio).
     pub live_raw_bytes: u64,
+    /// Sum of all extent bytes through the live maps (counts repeats: bytes before dedup).
+    pub referenced_raw_bytes: u64,
+    /// Uncompressed bytes of unique referenced objects (after dedup).
+    pub unique_raw_bytes: u64,
+    /// Compressed bytes of objects referenced by 2+ VMs (or VM + snapshot elsewhere).
+    pub shared_bytes: u64,
+    /// Compressed bytes of objects referenced by exactly one VM.
+    pub exclusive_bytes: u64,
+    /// Per-VM attribution (chart data).
+    pub per_vm: Vec<VmUsage>,
+}
+
+/// One row of the per-VM pool usage chart.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct VmUsage {
+    pub vmid: String,
+    pub name: String,
+    /// logical guest disk size (pool disks)
+    pub logical: u64,
+    /// sum of extent bytes in this VM's live maps (with repeated references)
+    pub referenced_raw: u64,
+    /// unique uncompressed object bytes this VM references (live + snapshot maps)
+    pub unique_raw: u64,
+    /// compressed pool bytes attributed to this VM (exclusive full + shared split)
+    pub physical: u64,
+    pub disks: u64,
+    pub snapshots: u64,
 }
 
 impl PoolStats {
+    /// dedup factor: bytes through the maps / unique raw bytes
+    pub fn dedup_ratio(&self) -> f64 {
+        if self.unique_raw_bytes == 0 {
+            return 1.0;
+        }
+        self.referenced_raw_bytes as f64 / self.unique_raw_bytes as f64
+    }
+    /// compression factor: unique raw bytes / compressed live object bytes
+    pub fn compression_ratio(&self) -> f64 {
+        let comp = self.objects_bytes.saturating_sub(self.dead_bytes);
+        if comp == 0 {
+            return 1.0;
+        }
+        self.unique_raw_bytes as f64 / comp as f64
+    }
     /// dedup+compression saved vs raw logical data, e.g. 2.4 means 2.4x smaller.
     pub fn ratio(&self) -> f64 {
         if self.physical == 0 {
@@ -350,60 +391,101 @@ impl Pool {
 
     // ---------- stats ----------
 
-    /// Compute pool stats: referenced set from live maps + snapshot maps, object scan, delta sizes.
+    /// Compute pool stats: referenced set from live maps + snapshot maps, object scan, delta
+    /// sizes, per-VM attribution and dedup/compression figures.
     pub fn stats(&self) -> Result<PoolStats, String> {
         let mut st = PoolStats::default();
-        let mut marked: HashSet<object::Hash> = HashSet::new();
         let vms = self.list_vms()?;
         st.vm_count = vms.len() as u64;
-        for m in &vms {
+        let mut sizes: std::collections::HashMap<object::Hash, u64> = std::collections::HashMap::new();
+        for (h, sz) in self.objects.list() {
+            sizes.insert(h, sz);
+        }
+        // hash -> (raw length, distinct VM indices that reference it)
+        let mut refs: std::collections::HashMap<object::Hash, (u64, Vec<u32>)> = std::collections::HashMap::new();
+        let mut per: Vec<VmUsage> = Vec::with_capacity(vms.len());
+        for (vi, m) in vms.iter().enumerate() {
+            let mut u = VmUsage { vmid: m.id.clone(), name: m.name.clone(), ..Default::default() };
             for i in Pool::pool_disks(m) {
+                u.disks += 1;
                 if let Ok(map) = self.load_map(&m.id, i) {
-                    map.referenced_hashes(&mut marked);
+                    u.logical += map.size;
                     st.logical += map.size;
+                    for e in &map.extents {
+                        u.referenced_raw += e.len;
+                        st.referenced_raw_bytes += e.len;
+                        let ent = refs.entry(e.hash).or_insert((e.len, Vec::new()));
+                        if !ent.1.contains(&(vi as u32)) {
+                            ent.1.push(vi as u32);
+                        }
+                    }
                 }
                 for (_, p) in delta::list_segments(&self.vm_dir(&m.id), i) {
-                    st.delta_bytes += fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                    st.delta_bytes += fs::metadata(&p).map(|md| md.len()).unwrap_or(0);
                 }
             }
-            // snapshot maps
             if let Ok(rd) = fs::read_dir(self.snapshots_dir(&m.id)) {
                 for de in rd.flatten() {
-                    // snapshot logical size is NOT added to logical (only current)
+                    u.snapshots += 1;
                     if let Ok(files) = fs::read_dir(de.path()) {
                         for fe in files.flatten() {
                             let n = fe.file_name();
                             let n = n.to_string_lossy();
                             if n.starts_with("disk") && n.ends_with(".map") {
                                 if let Ok(map) = DiskMap::read_file(&fe.path()) {
-                                    map.referenced_hashes(&mut marked);
+                                    for e in &map.extents {
+                                        let ent = refs.entry(e.hash).or_insert((e.len, Vec::new()));
+                                        if !ent.1.contains(&(vi as u32)) {
+                                            ent.1.push(vi as u32);
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
+            per.push(u);
         }
-        // scan objects
-        for (h, size) in self.objects.list() {
-            st.object_count += 1;
-            st.objects_bytes += size;
-            if !marked.contains(&h) {
-                st.dead_count += 1;
-                st.dead_bytes += size;
+        // per-object attribution: exclusive -> owner, shared -> split (remainder to first)
+        for (h, (raw, users)) in &refs {
+            st.unique_raw_bytes += *raw;
+            let sz = sizes.get(h).copied().unwrap_or(0);
+            for &vi in users {
+                if let Some(u) = per.get_mut(vi as usize) {
+                    u.unique_raw += *raw;
+                }
             }
-        }
-        st.physical = st.objects_bytes + st.delta_bytes;
-        // live raw bytes (uncompressed) for ratio display: sum of extent lens
-        for m in &vms {
-            for i in Pool::pool_disks(m) {
-                if let Ok(map) = self.load_map(&m.id, i) {
-                    for e in &map.extents {
-                        st.live_raw_bytes += e.len;
+            let n = users.len();
+            if n == 0 {
+                continue;
+            }
+            if n == 1 {
+                st.exclusive_bytes += sz;
+                per[users[0] as usize].physical += sz;
+            } else {
+                st.shared_bytes += sz;
+                let share = sz / n as u64;
+                let rem = sz % n as u64;
+                for (idx, &vi) in users.iter().enumerate() {
+                    if let Some(u) = per.get_mut(vi as usize) {
+                        u.physical += share + if idx == 0 { rem } else { 0 };
                     }
                 }
             }
         }
+        // object scan: totals + dead (unreferenced)
+        for (h, size) in &sizes {
+            st.object_count += 1;
+            st.objects_bytes += *size;
+            if !refs.contains_key(h) {
+                st.dead_count += 1;
+                st.dead_bytes += *size;
+            }
+        }
+        st.physical = st.objects_bytes + st.delta_bytes;
+        st.live_raw_bytes = st.unique_raw_bytes;
+        st.per_vm = per;
         Ok(st)
     }
 

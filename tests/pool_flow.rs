@@ -722,3 +722,39 @@ fn auto_gc_respects_threshold_busy_and_disabled() {
     assert!(g.swept_objects > 0, "expected swept objects");
     assert!(pool.stats().unwrap().dead_bytes < 1 << 20, "dead bytes should be gone");
 }
+
+/// Stats breakdown: per-VM attribution adds up, dedup/shared/exclusive accounting is sane.
+#[test]
+fn stats_breakdown_and_dedup_accounting() {
+    let (_p, pool) = setup("statsbd");
+    let _m1 = mkvm(&pool, "aaaa0020", 16);
+    let _m2 = mkvm(&pool, "aaaa0021", 16);
+    let shared = pattern(2 << 20, 5);
+    let only1 = vec![0xABu8; 1 << 20]; // highly compressible -> tests compression_ratio too
+    for (vm, extra) in [("aaaa0020", Some(&only1[..])), ("aaaa0021", None)] {
+        let live = pool.start_live(vm).unwrap();
+        let ld = live.disks[0].clone();
+        ld.write(0, &shared).unwrap();
+        if let Some(e) = extra {
+            ld.write(4 << 20, e).unwrap();
+        }
+        drop(ld);
+        live.stop();
+        pool.fold_vm(vm).unwrap();
+    }
+    let st = pool.stats().unwrap();
+    // 2 MiB shared written by both VMs is referenced twice through the maps
+    assert!(st.referenced_raw_bytes >= 2 * (2 << 20) + (1 << 20), "referenced {}", st.referenced_raw_bytes);
+    assert!(st.unique_raw_bytes <= st.referenced_raw_bytes);
+    assert!(st.shared_bytes > 0, "shared objects expected: {:?}", st.shared_bytes);
+    assert!(st.exclusive_bytes > 0, "exclusive objects expected");
+    assert!(st.dedup_ratio() > 1.0, "dedup ratio {}", st.dedup_ratio());
+    assert!(st.compression_ratio() > 1.2, "compression {}", st.compression_ratio());
+    let vm1 = st.per_vm.iter().find(|v| v.vmid == "aaaa0020").unwrap();
+    let vm2 = st.per_vm.iter().find(|v| v.vmid == "aaaa0021").unwrap();
+    assert_eq!(vm1.logical, 16 << 20);
+    assert!(vm1.physical > vm2.physical, "vm1 {} should exceed vm2 {}", vm1.physical, vm2.physical);
+    // attribution adds up exactly: exclusive + shared split across VMs
+    let sum: u64 = st.per_vm.iter().map(|v| v.physical).sum();
+    assert_eq!(sum, st.exclusive_bytes + st.shared_bytes, "attribution must add up");
+}
