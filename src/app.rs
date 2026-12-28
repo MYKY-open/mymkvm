@@ -173,6 +173,7 @@ impl App {
         let build_opts = build::load_options(&paths);
         let autogc = crate::pool::load_auto_gc(&paths);
         let show_preflight = !preflight::visible_warnings(&preflight, &prefs).is_empty();
+        let disks = pool.list_disks();
 
         let app = App {
             vms: pool.list_vms().unwrap_or_default(),
@@ -201,7 +202,7 @@ impl App {
             autogc,
             ask_pool_mode: fresh_pool,
             trim_busy: false,
-            disks: Vec::new(),
+            disks,
             new_disk_name: String::new(),
             new_disk_gb: 20.0,
             disk_clone: None,
