@@ -82,10 +82,12 @@ impl Pool {
         }
         // 2. collect every map file (live per-VM maps + snapshot maps)
         let mut map_paths: Vec<std::path::PathBuf> = Vec::new();
+        let mut seen_paths: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
         for m in self.list_vms()? {
             for d in Pool::pool_disks(&m) {
-                let p = self.map_path(&m.id, d);
-                if p.is_file() {
+                // resolve shared/attached disks to their owning map; skip dangling sources
+                let Ok(p) = self.resolved_map_path(&m, d) else { continue };
+                if p.is_file() && seen_paths.insert(p.clone()) {
                     map_paths.push(p);
                 }
             }
@@ -200,7 +202,7 @@ impl Pool {
         let mut set = HashSet::new();
         for m in self.list_vms()? {
             for d in Pool::pool_disks(&m) {
-                if let Ok(map) = self.load_map(&m.id, d) {
+                if let Ok(map) = self.load_map_for(&m, d) {
                     map.referenced_hashes(&mut set);
                 }
             }

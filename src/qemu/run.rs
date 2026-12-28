@@ -263,10 +263,19 @@ pub fn build_argv(paths: &Paths, meta: &VmMeta, ctx: &RunCtx) -> Result<Vec<Stri
                 let export = format!("disk{i}");
                 let url = format!("nbd+unix:///{export}?socket={}", ctx.nbd_socket.display());
                 let id = format!("d{i}");
+                // resolve shared sources: read-only attachments get a read-only drive
+                let loader = |vid: &str| {
+                    crate::vm::load_meta(&paths.data.join("pool").join("vms").join(vid).join("meta")).ok()
+                };
+                let ro = crate::vm::resolve_disk_ref(meta, i, &loader).map_err(|e| format!("disk{i}: {e}"))?.readonly;
                 a.push("-drive".into());
-                a.push(format!(
-                    "file={url},if=none,id={id},format=raw,cache={cache_mode},discard=unmap,detect-zeroes=unmap"
-                ));
+                if ro {
+                    a.push(format!("file={url},if=none,id={id},format=raw,readonly=on"));
+                } else {
+                    a.push(format!(
+                        "file={url},if=none,id={id},format=raw,cache={cache_mode},discard=unmap,detect-zeroes=unmap"
+                    ));
+                }
                 let bootidx = if i == 0 && !meta.boot_cdrom_first { 1 } else { 3 + i };
                 let dev = disk_dev(&id, bootidx, &mut next_ide);
                 a.extend(["-device".to_string(), dev]);
@@ -651,6 +660,37 @@ mod tests {
         x.serial_mode = "window".into();
         let sx = build_argv(&p, &x, &cx).unwrap().join(" ");
         assert!(sx.contains("-serial vc"), "{sx}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn shared_disk_readonly_drive_in_argv() {
+        let (p, d) = paths("sharedargv");
+        let vdir = p.data.join("pool").join("vms");
+        let owner = VmMeta::new_default("bb001100".into(), "o".into(), "x86_64".into());
+        let mut att = VmMeta::new_default("bb001101".into(), "a".into(), "x86_64".into());
+        att.disks[0].source = "bb001100:0".into();
+        att.disks[0].mode = "ro".into();
+        for m in [&owner, &att] {
+            let dir = vdir.join(&m.id);
+            std::fs::create_dir_all(&dir).unwrap();
+            crate::vm::save_meta(&dir.join("meta"), m).unwrap();
+        }
+        let c = ctx(&p, &att.id, false);
+        let s = build_argv(&p, &att, &c).unwrap().join(" ");
+        assert!(s.contains("id=d0,format=raw,readonly=on"), "ro attach gets a readonly drive: {s}");
+        assert!(!s.contains("discard=unmap"), "{s}");
+        // rw attach: normal writable drive
+        let mut att_rw = att.clone();
+        att_rw.disks[0].mode = "rw".into();
+        crate::vm::save_meta(&vdir.join(&att_rw.id).join("meta"), &att_rw).unwrap();
+        let s = build_argv(&p, &att_rw, &c).unwrap().join(" ");
+        assert!(s.contains("discard=unmap,detect-zeroes=unmap"), "{s}");
+        assert!(!s.contains("readonly=on"), "{s}");
+        // dangling source is reported as an argv error, not a QEMU crash
+        std::fs::remove_dir_all(vdir.join("bb001100")).unwrap();
+        let e = build_argv(&p, &att_rw, &c).unwrap_err();
+        assert!(e.contains("bb001100"), "{e}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

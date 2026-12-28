@@ -697,10 +697,14 @@ impl Pool {
     pub fn trim_free_space(&self, vmid: &str, disk: usize) -> Result<TrimReport, String> {
         let meta = self.read_meta(vmid)?;
         match meta.disks.get(disk) {
-            Some(d) if d.kind == crate::vm::DiskKind::Pool => {}
+            Some(d) if d.kind == crate::vm::DiskKind::Pool => {
+                if d.is_attached() {
+                    return Err(format!("disk{disk} is attached from {}{}; trim it on the owning VM", d.source, if d.mode.trim() == "ro" { " (read-only)" } else { "" }));
+                }
+            }
             _ => return Err(format!("disk{disk} is not a pool disk")),
         }
-        let map = self.load_map(vmid, disk)?;
+        let map = self.load_map_for(&meta, disk)?;
         let bk = self.backing();
         let (ranges, parts, warnings) = collect_free_ranges(&map, &bk)?;
         let free_bytes: u64 = ranges.iter().map(|(a, b)| b - a).sum();

@@ -22,6 +22,7 @@ impl Pool {
             return Err("invalid snapshot name (use letters, digits, . _ -)".into());
         }
         let meta = self.read_meta(vmid)?;
+        self.ensure_no_attached_disks(&meta)?;
         // fold any leftover deltas so the snapshot is complete
         for d in Pool::pool_disks(&meta) {
             self.fold_disk(vmid, d)?;
@@ -91,6 +92,7 @@ impl Pool {
             return Err(format!("no snapshot '{name}'"));
         }
         let meta = self.read_meta(vmid)?;
+        self.ensure_no_attached_disks(&meta)?;
         let snap_meta = vm::load_meta(&sdir.join("meta"))?;
         if snap_meta.disks.len() != meta.disks.len() {
             return Err("snapshot has a different disk layout; cannot roll back (clone it instead)".into());
@@ -110,10 +112,23 @@ impl Pool {
         Ok(())
     }
 
+    /// Snapshots copy/restore this VM's own maps only, so attached shared disks are refused.
+    fn ensure_no_attached_disks(&self, meta: &VmMeta) -> Result<(), String> {
+        let att: Vec<String> = meta.disks.iter().enumerate().filter(|(_, d)| d.is_attached()).map(|(i, d)| format!("disk{i} ← {}", d.source)).collect();
+        if !att.is_empty() {
+            return Err(format!(
+                "VM has attached shared disks ({}); detach them or turn them into clones first",
+                att.join(", ")
+            ));
+        }
+        Ok(())
+    }
+
     /// Clone snapshot into a new VM (new id / name). Returns the new VM's meta.
     pub fn snapshot_clone(&self, vmid: &str, name: &str, new_id: &str, new_name: &str) -> Result<VmMeta, String> {
         let sdir = self.snapshot_dir(vmid, name);
         let mut meta = vm::load_meta(&sdir.join("meta"))?;
+        self.ensure_no_attached_disks(&meta)?;
         if self.vm_dir(new_id).exists() {
             return Err(format!("VM id {new_id} already exists"));
         }

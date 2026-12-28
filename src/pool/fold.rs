@@ -72,7 +72,8 @@ impl Pool {
         if segs.is_empty() {
             return Ok(None);
         }
-        let map = self.load_map(vmid, disk)?;
+        let meta = self.read_meta(vmid)?;
+        let map = self.load_map_for(&meta, disk)?;
         let (mut overlay, applied, torn) = delta::replay_files(&segs).map_err(|e| format!("replay deltas: {e}"))?;
         // clip records to disk bounds (defensive; NBD writes are bounds-checked)
         let size = map.size;
@@ -106,7 +107,7 @@ impl Pool {
         new_map.validate().map_err(|e| format!("folded map invalid: {e}"))?;
         // all new objects must be durable before the map that references them is committed
         self.objects.flush().map_err(|e| format!("flush objects: {e}"))?;
-        self.save_map(vmid, disk, &new_map)?;
+        self.save_map_for(&meta, disk, &new_map)?;
         // committed: drop segments
         for (_, p) in delta::list_segments(&dir, disk) {
             let _ = std::fs::remove_file(&p);
@@ -124,7 +125,8 @@ impl Pool {
             return Ok(None);
         }
         let seg_paths: Vec<std::path::PathBuf> = seg_files.iter().map(|(_, p)| p.clone()).collect();
-        let map = self.load_map(vmid, disk)?;
+        let meta = self.read_meta(vmid)?;
+        let map = self.load_map_for(&meta, disk)?;
         let (mut overlay, applied, torn) = delta::replay_files(&seg_paths).map_err(|e| format!("replay deltas: {e}"))?;
         // clip records to disk bounds (defensive; NBD writes are bounds-checked)
         let size = map.size;
@@ -178,7 +180,7 @@ impl Pool {
         }
         new_map.validate().map_err(|e| format!("folded map invalid: {e}"))?;
         // segment data is durable (fsynced above) -> commit map atomically
-        self.save_map(vmid, disk, &new_map)?;
+        self.save_map_for(&meta, disk, &new_map)?;
         // committed: drop the delta names (segment hardlinks keep the data)
         for (_, p) in &seg_files {
             let _ = std::fs::remove_file(p);

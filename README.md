@@ -145,3 +145,18 @@ and `exfatprogs` for the filesystem-trim tests; missing tools are skipped with a
 - Rootless by design: no setuid, no daemons, no mounts. Pool lock is `flock`-based; GC is offline-only.
 - The QEMU that mymkvm downloads/builds is GPLv2 and is not distributed with this repo.
 - mymkvm itself is MIT licensed — see [LICENSE](LICENSE).
+
+## Sharing disks between VMs
+
+Each pool disk row in the VM editor has a **source** dropdown listing every other VM's pool disks. Three modes:
+
+- **clone (default)** – on Save the source map is copied into this VM (instant, no data copy, no extra space thanks to the shared object/segment pool). Afterwards the disk is independent: writes in either VM never affect the other. Label shows `clone of <vmid>:<disk>`.
+- **attach rw (exclusive)** – both VMs use the *same* map (like plugging the same physical disk into two machines). A per-disk flock guarantees only one running VM holds it for writing; the other gets `disk d0 (vmid:0) is in use by another running VM`.
+- **attach ro (shared)** – read-only view of the source map: several running VMs may attach it at the same time (QEMU drive `readonly=on`, NBD export advertises READ_ONLY and rejects writes/trim). A writer (owner or rw attach) is blocked while any reader holds the disk.
+
+Details:
+- Locks: `data/run/disk-<owner-vmid>-<disk>.lock` (exclusive for own/write disks, shared for read-only attachments).
+- Attached disks' writes are journalled in the attaching VM's delta dir and folded into the **owner's** map; GC and flat compaction follow the source and count the owner map once.
+- Snapshots are refused while a VM has attached (rw/ro) disks (`clone` them first); import/trim are refused on attached disks; export works.
+- Deleting a VM is refused while another VM references one of its disks; detaching in the referencing VM is just switching its source back to "own disk".
+- Stats attribute an attached disk's bytes to its owner only.

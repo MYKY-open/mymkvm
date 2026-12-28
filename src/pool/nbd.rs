@@ -78,21 +78,27 @@ const INFO_BLOCK_SIZE: u16 = 3;
 
 const EIO: u32 = 5;
 const EINVAL: u32 = 22;
+const EROFS: u32 = 30;
 
 /// NBD_FLAG_HAS_FLAGS | SEND_FLUSH | SEND_TRIM | SEND_WRITE_ZEROES | CAN_MULTI_CONN
 const EXPORT_FLAGS: u16 = 1 | 4 | 32 | 64 | 256;
+/// NBD_FLAG_HAS_FLAGS | READ_ONLY | SEND_FLUSH | CAN_MULTI_CONN
+const EXPORT_FLAGS_RO: u16 = 1 | 2 | 4 | 256;
 
 // ---------- live disk ----------
 
 struct LiveState {
     overlay: Overlay,
-    writer: DeltaWriter,
+    /// None for read-only attachments (no delta log is ever created).
+    writer: Option<DeltaWriter>,
     cur_seg: usize,
 }
 
 pub struct LiveDisk {
     pub export: String,
     pub disk_idx: usize,
+    /// Read-only export (shared read-only attachment): rejects writes/trim, advertises READ_ONLY.
+    pub readonly: bool,
     pub map: DiskMap,
     store: ObjectStore,
     segs: SegStore,
@@ -114,13 +120,44 @@ impl LiveDisk {
         flush_mode: FlushMode,
         vm_dir: PathBuf,
     ) -> io::Result<Arc<LiveDisk>> {
-        let writer = DeltaWriter::create_with(&vm_dir, disk_idx, flat)?;
-        let f = writer.file()?;
+        Self::new_mode(export, disk_idx, map, store, segs, flat, flush_mode, vm_dir, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_mode(
+        export: String,
+        disk_idx: usize,
+        map: DiskMap,
+        store: ObjectStore,
+        segs: SegStore,
+        flat: bool,
+        flush_mode: FlushMode,
+        vm_dir: PathBuf,
+        readonly: bool,
+    ) -> io::Result<Arc<LiveDisk>> {
+        if readonly {
+            // read-only attachment: never touch the delta dir
+            return Ok(Arc::new(LiveDisk {
+                export,
+                disk_idx,
+                readonly,
+                map,
+                store,
+                segs,
+                dir: vm_dir,
+                flush_mode,
+                last_sync: Mutex::new(std::time::Instant::now() - FLUSH_DEBOUNCE - Duration::from_secs(1)),
+                state: RwLock::new(LiveState { overlay: Overlay::new(), writer: None, cur_seg: 0 }),
+            }));
+        }
+        let w = DeltaWriter::create_with(&vm_dir, disk_idx, flat)?;
+        let f = w.file()?;
         let mut overlay = Overlay::new();
         overlay.files.push(f);
         Ok(Arc::new(LiveDisk {
             export,
             disk_idx,
+            readonly,
             map,
             store,
             segs,
@@ -128,8 +165,12 @@ impl LiveDisk {
             flush_mode,
             // make sure the very first flush really syncs in debounce mode
             last_sync: Mutex::new(std::time::Instant::now() - FLUSH_DEBOUNCE - Duration::from_secs(1)),
-            state: RwLock::new(LiveState { overlay, writer, cur_seg: 0 }),
+            state: RwLock::new(LiveState { overlay, writer: Some(w), cur_seg: 0 }),
         }))
+    }
+
+    fn writable(st: &mut LiveState) -> Result<&mut DeltaWriter, String> {
+        st.writer.as_mut().ok_or_else(|| "disk is attached read-only".to_string())
     }
 
     pub fn size(&self) -> u64 {
@@ -143,6 +184,9 @@ impl LiveDisk {
     }
 
     pub fn write(&self, off: u64, data: &[u8]) -> Result<(), String> {
+        if self.readonly {
+            return Err("disk is attached read-only".into());
+        }
         let end = off.checked_add(data.len() as u64).ok_or("offset overflow")?;
         if end > self.map.size {
             return Err("write beyond disk size".into());
@@ -150,20 +194,20 @@ impl LiveDisk {
         let mut st = self.state.write().map_err(|_| "overlay lock poisoned".to_string())?;
         let len = data.len() as u64;
         if crate::fsutil::all_zero(data) {
-            st.writer.append_zero(off, len).map_err(|e| e.to_string())?;
+            Self::writable(&mut st)?.append_zero(off, len).map_err(|e| e.to_string())?;
             st.overlay.put(off, len, true, 0, 0);
             return Ok(());
         }
-        if st.writer.should_roll() {
+        if Self::writable(&mut st)?.should_roll() {
             let dir = self.dir.clone();
             let disk = self.disk_idx;
-            let nw = st.writer.roll(&dir, disk).map_err(|e| e.to_string())?;
+            let nw = Self::writable(&mut st)?.roll(&dir, disk).map_err(|e| e.to_string())?;
             let f = nw.file().map_err(|e| e.to_string())?;
             st.overlay.files.push(f);
             st.cur_seg = st.overlay.files.len() - 1;
-            st.writer = nw;
+            st.writer = Some(nw);
         }
-        let (data_off, comp) = st.writer.append_write(off, data).map_err(|e| e.to_string())?;
+        let (data_off, comp) = Self::writable(&mut st)?.append_write(off, data).map_err(|e| e.to_string())?;
         let seg = st.cur_seg;
         st.overlay.put_rec(off, len, false, seg, data_off, comp);
         Ok(())
@@ -171,6 +215,9 @@ impl LiveDisk {
 
     /// TRIM / WRITE_ZEROES: record a zero extent (physical space freed only at GC/fold).
     pub fn zero(&self, off: u64, len: u64) -> Result<(), String> {
+        if self.readonly {
+            return Err("disk is attached read-only".into());
+        }
         let end = off.checked_add(len).ok_or("offset overflow")?;
         if end > self.map.size {
             return Err("trim beyond disk size".into());
@@ -179,12 +226,15 @@ impl LiveDisk {
             return Ok(());
         }
         let mut st = self.state.write().map_err(|_| "overlay lock poisoned".to_string())?;
-        st.writer.append_zero(off, len).map_err(|e| e.to_string())?;
+        Self::writable(&mut st)?.append_zero(off, len).map_err(|e| e.to_string())?;
         st.overlay.put(off, len, true, 0, 0);
         Ok(())
     }
 
     pub fn flush(&self) -> io::Result<()> {
+        if self.readonly {
+            return Ok(());
+        }
         match self.flush_mode {
             FlushMode::Lazy => Ok(()),
             FlushMode::Debounce => {
@@ -193,13 +243,18 @@ impl LiveDisk {
                     return Ok(());
                 }
                 let mut st = self.state.write().map_err(|_| io::Error::other("overlay lock poisoned"))?;
-                st.writer.sync()?;
+                if let Some(w) = st.writer.as_mut() {
+                    w.sync()?;
+                }
                 *last = std::time::Instant::now();
                 Ok(())
             }
             FlushMode::Safe => {
                 let mut st = self.state.write().map_err(|_| io::Error::other("overlay lock poisoned"))?;
-                st.writer.sync()
+                match st.writer.as_mut() {
+                    Some(w) => w.sync(),
+                    None => Ok(()),
+                }
             }
         }
     }
@@ -372,7 +427,7 @@ fn handle_conn(stream: UnixStream, disks: &[Arc<LiveDisk>]) -> io::Result<()> {
                         let mut info = Vec::with_capacity(12);
                         info.extend_from_slice(&INFO_EXPORT.to_be_bytes());
                         info.extend_from_slice(&d.size().to_be_bytes());
-                        info.extend_from_slice(&EXPORT_FLAGS.to_be_bytes());
+                        info.extend_from_slice(&export_flags(d).to_be_bytes());
                         write_option_reply(&mut w, opt, REP_INFO, &info)?;
                         if reqs.contains(&INFO_BLOCK_SIZE) {
                             let mut bs = Vec::with_capacity(14);
@@ -397,7 +452,7 @@ fn handle_conn(stream: UnixStream, disks: &[Arc<LiveDisk>]) -> io::Result<()> {
                 match disks.iter().find(|d| d.export == name) {
                     Some(d) => {
                         w.write_all(&d.size().to_be_bytes())?;
-                        w.write_all(&EXPORT_FLAGS.to_be_bytes())?;
+                        w.write_all(&export_flags(d).to_be_bytes())?;
                         if !no_zeroes {
                             w.write_all(&[0u8; 124])?;
                         }
@@ -415,6 +470,14 @@ fn handle_conn(stream: UnixStream, disks: &[Arc<LiveDisk>]) -> io::Result<()> {
                 write_option_reply(&mut w, opt, REP_ERR_UNSUP, &[])?;
             }
         }
+    }
+}
+
+fn export_flags(d: &LiveDisk) -> u16 {
+    if d.readonly {
+        EXPORT_FLAGS_RO
+    } else {
+        EXPORT_FLAGS
     }
 }
 
@@ -600,6 +663,17 @@ fn transmission(disk: &Arc<LiveDisk>, r: &mut BufReader<UnixStream>, w: UnixStre
                 }
                 CMD_WRITE => {
                     let end = offset.checked_add(length);
+                    if disk.readonly {
+                        let mut left = length as usize;
+                        let mut sink = [0u8; 65536];
+                        while left > 0 {
+                            let n = left.min(sink.len());
+                            r.read_exact(&mut sink[..n])?;
+                            left -= n;
+                        }
+                        send_simple_reply(&writer, EROFS, handle)?;
+                        continue;
+                    }
                     if length > MAX_XFER {
                         // still must consume payload to stay in sync
                         let mut sink = vec![0u8; length as usize];
@@ -627,6 +701,10 @@ fn transmission(disk: &Arc<LiveDisk>, r: &mut BufReader<UnixStream>, w: UnixStre
                     tx_mut.send(MutJob::Flush { handle }).map_err(|_| io::Error::other("mutation worker gone"))?;
                 }
                 CMD_TRIM | CMD_WRITE_ZEROES => {
+                    if disk.readonly {
+                        send_simple_reply(&writer, EROFS, handle)?;
+                        continue;
+                    }
                     let end = offset.checked_add(length);
                     if end.is_none() || end.unwrap() > disk.size() {
                         send_simple_reply(&writer, EINVAL, handle)?;

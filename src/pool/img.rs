@@ -46,6 +46,9 @@ impl Pool {
         if d.kind != DiskKind::Pool {
             return Err("import target must be a pool disk".into());
         }
+        if d.is_attached() {
+            return Err(format!("disk{disk} is attached from {}; import into the owning VM or clone it first", d.source));
+        }
         self.fold_disk(vmid, disk)?;
         let old_map = self.load_map(vmid, disk)?;
         let old_size = old_map.size;
@@ -94,7 +97,7 @@ impl Pool {
         if d.kind != DiskKind::Pool {
             return Err("export source must be a pool disk".into());
         }
-        let map = self.load_map(vmid, disk)?;
+        let map = self.load_map_for(&meta, disk)?;
         if let Some(p) = dest.parent() {
             std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
         }
@@ -142,6 +145,9 @@ impl Pool {
     /// Replace a pool disk's content by importing a raw stream (used by import + tests).
     pub fn import_raw_reader<R: Read>(&self, vmid: &str, disk: usize, reader: &mut R) -> Result<ImportReport, String> {
         let mut meta = self.read_meta(vmid)?;
+        if meta.disks.get(disk).map(|d| d.is_attached()).unwrap_or(false) {
+            return Err(format!("disk{disk} is attached from another VM; clone it first"));
+        }
         self.fold_disk(vmid, disk)?;
         let old_size = self.load_map(vmid, disk).map(|m| m.size).unwrap_or(0);
         let (map, bytes, chunks) = self.import_stream(vmid, disk, reader, old_size)?;

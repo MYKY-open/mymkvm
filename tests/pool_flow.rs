@@ -248,6 +248,105 @@ fn import_export_raw_and_qcow2() {
 }
 
 #[test]
+fn shared_disks_clone_attach_ro_and_locks() {
+    let (_p, pool) = setup("share");
+    let a = mkvm(&pool, "aaaa1001", 8);
+    // put known content into A's disk0
+    {
+        let live = pool.start_live(&a.id).unwrap();
+        live.disks[0].write(4096, &pattern(8192, 5)).unwrap();
+        live.stop();
+        pool.fold_vm(&a.id).unwrap();
+    }
+    let a_before = read_disk(&pool, &a.id, 0, 4096, 8192);
+
+    // --- clone: B's disk0 = clone of A's disk0 (map copy, instant) ---
+    let mut b = mkvm(&pool, "aaaa1002", 8);
+    b.disks[0].source = format!("{}:0", a.id);
+    b.disks[0].mode = "clone".into();
+    pool.materialize_clones(&mut b).unwrap();
+    assert_eq!(b.disks[0].source, "");
+    assert_eq!(b.disks[0].cloned_from, format!("{}:0", a.id));
+    pool.save_meta(&b).unwrap();
+    assert_eq!(read_disk(&pool, &b.id, 0, 4096, 8192), a_before, "clone starts with source content");
+    // clone diverges: writes to B must not touch A
+    {
+        let live = pool.start_live(&b.id).unwrap();
+        live.disks[0].write(65536, &pattern(4096, 9)).unwrap();
+        live.stop();
+        pool.fold_vm(&b.id).unwrap();
+    }
+    assert_eq!(read_disk(&pool, &a.id, 0, 4096, 8192), a_before, "source unchanged by clone writes");
+    assert_eq!(read_disk(&pool, &b.id, 0, 65536, 4096), pattern(4096, 9));
+    assert!(read_disk(&pool, &a.id, 0, 65536, 4096).iter().all(|&x| x == 0));
+
+    // --- attach rw (exclusive): C shares A's map directly ---
+    let mut c = mkvm(&pool, "aaaa1003", 8);
+    c.disks[0].source = format!("{}:0", a.id);
+    c.disks[0].mode = "rw".into();
+    pool.materialize_clones(&mut c).unwrap();
+    pool.save_meta(&c).unwrap();
+    assert_eq!(c.disks[0].size_mb, 8, "size synced from source map");
+    // attach ro (shared): D read-only view of A's disk0
+    let mut d = mkvm(&pool, "aaaa1004", 8);
+    d.disks[0].source = format!("{}:0", a.id);
+    d.disks[0].mode = "ro".into();
+    pool.materialize_clones(&mut d).unwrap();
+    pool.save_meta(&d).unwrap();
+    assert!(pool.disk_refs_to(&a.id).len() == 2, "A is referenced by C and D");
+    // snapshots refused while attached disks exist
+    assert!(pool.snapshot_create(&c.id, "s1").is_err());
+    // delete of the source VM refused while referenced
+    assert!(pool.delete_vm(&a.id).is_err());
+
+    let live_c = pool.start_live(&c.id).unwrap();
+    live_c.disks[0].write(131072, &pattern(4096, 7)).unwrap();
+    // while C holds the exclusive disk lock: A (owner), C again and ro-attach D must all fail
+    assert!(pool.start_live(&a.id).is_err(), "owner blocked while attached rw");
+    assert!(pool.start_live(&c.id).is_err(), "same disk cannot be opened twice for write");
+    assert!(pool.start_live(&d.id).is_err(), "ro attach blocked while a writer holds the disk");
+    live_c.stop();
+    pool.fold_vm(&c.id).unwrap();
+    assert_eq!(read_disk(&pool, &a.id, 0, 131072, 4096), pattern(4096, 7), "writes through attached disk land on owner map");
+
+    // --- ro attach: multiple readers concurrently, writes rejected, owner blocked while reading ---
+    let live_d = pool.start_live(&d.id).unwrap();
+    let mut d2 = mkvm(&pool, "aaaa1005", 8);
+    d2.disks[0].source = format!("{}:0", a.id);
+    d2.disks[0].mode = "ro".into();
+    pool.materialize_clones(&mut d2).unwrap();
+    pool.save_meta(&d2).unwrap();
+    let live_d2 = pool.start_live(&d2.id).unwrap();
+    let mut buf = vec![0u8; 16];
+    live_d.disks[0].read(131072, &mut buf, &mymkvm::pool::cache::ChunkCache::new(1 << 20)).unwrap();
+    assert_eq!(&buf, &pattern(4096, 7)[..16], "ro attach reads owner content");
+    assert!(live_d.disks[0].write(131072, b"nope").is_err(), "ro attach rejects writes");
+    assert!(pool.start_live(&a.id).is_err(), "owner blocked while ro readers attached");
+    live_d.stop();
+    live_d2.stop();
+
+    // --- after detaching everything, A can run, be deleted, and B's clone survives GC ---
+    let mut c_off = pool.read_meta(&c.id).unwrap();
+    c_off.disks[0].source.clear();
+    c_off.disks[0].mode.clear();
+    pool.materialize_clones(&mut c_off).unwrap();
+    pool.save_meta(&c_off).unwrap();
+    for id in [&d.id, &d2.id] {
+        let mut m = pool.read_meta(id).unwrap();
+        m.disks[0].source.clear();
+        m.disks[0].mode.clear();
+        pool.materialize_clones(&mut m).unwrap();
+        pool.save_meta(&m).unwrap();
+    }
+    assert!(pool.disk_refs_to(&a.id).is_empty());
+    pool.delete_vm(&a.id).unwrap();
+    pool.gc().unwrap();
+    assert_eq!(read_disk(&pool, &b.id, 0, 65536, 4096), pattern(4096, 9), "clone survives source deletion + GC");
+    assert_eq!(read_disk(&pool, &b.id, 0, 4096, 8192), a_before, "clone keeps cloned base after GC");
+    let _ = fs::remove_dir_all(&pool.data_dir);
+}
+
+#[test]
 fn gc_refuses_while_lock_held_and_crash_leftover_deltas_fold() {
     let (p, pool) = setup("crash");
     mkvm(&pool, "eeee0001", 4);
