@@ -98,6 +98,9 @@ pub struct VmMeta {
     /// Legacy serial flag (kept for old metas): log to data/logs/<vmid>-serial.log.
     #[serde(default)]
     pub serial: bool,
+    /// Input devices: "auto" (PS/2 on x86, USB keyboard+tablet elsewhere) | "usb" | "ps2".
+    #[serde(default = "default_input")]
+    pub input: String,
     /// Serial console: "off" | "file" (log file) | "window" (QEMU vc text window).
     /// Empty = fall back to the legacy `serial` bool.
     #[serde(default)]
@@ -118,6 +121,9 @@ fn default_nic_model() -> String {
 }
 fn default_disk_flush() -> String {
     "safe".into()
+}
+fn default_input() -> String {
+    "auto".into()
 }
 fn default_gpu() -> String {
     "std".into()
@@ -175,6 +181,7 @@ impl VmMeta {
             audio: false,
             serial: false,
             serial_mode: String::new(),
+            input: default_input(),
             guest_agent: false,
         }
     }

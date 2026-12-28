@@ -1285,6 +1285,26 @@ impl App {
                         ui.add_enabled(!running, egui::Checkbox::new(&mut d.audio, "SDL audio (default off)"));
                         ui.end_row();
 
+                        ui.label("Input");
+                        ui.horizontal(|ui| {
+                            ui.add_enabled_ui(!running, |ui| {
+                                egui::ComboBox::from_id_salt("input_combo")
+                                    .selected_text(input_label(&d.input))
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut d.input, "auto".into(), "auto (PS/2 on x86, USB kbd+tablet elsewhere)");
+                                        ui.selectable_value(&mut d.input, "ps2".into(), "PS/2 / machine default only");
+                                        ui.selectable_value(&mut d.input, "usb".into(), "USB keyboard + tablet");
+                                    });
+                            });
+                            if d.input.trim() == "ps2" && !matches!(d.arch.as_str(), "x86_64" | "i386") {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(240, 200, 120),
+                                    "this machine has no PS/2 — firmware/GRUB menus may not be usable",
+                                );
+                            }
+                        });
+                        ui.end_row();
+
                         ui.label("Serial console");
                         ui.horizontal(|ui| {
                             ui.add_enabled_ui(!running, |ui| {
@@ -1815,6 +1835,14 @@ fn nic_model_label(s: &str) -> &'static str {
         "e1000" => "e1000 (legacy Intel)",
         "rtl8139" => "rtl8139 (legacy)",
         _ => "virtio-net",
+    }
+}
+
+fn input_label(i: &str) -> &'static str {
+    match i.trim() {
+        "ps2" => "PS/2 / machine default",
+        "usb" => "USB keyboard + tablet",
+        _ => "auto",
     }
 }
 

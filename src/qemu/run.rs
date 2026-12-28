@@ -296,9 +296,13 @@ pub fn build_argv(paths: &Paths, meta: &VmMeta, ctx: &RunCtx) -> Result<Vec<Stri
         }
         usb_devs.push(parse_usb_spec(spec)?);
     }
-    // Non-x86 machines have no PS/2 keyboard: give them a USB keyboard + tablet, otherwise
-    // firmware/GRUB menus cannot be driven at all.
-    let usb_input = !is_x86 && matches!(arch, "aarch64" | "riscv64" | "loongarch64" | "arm");
+    // Input devices: "auto" = PS/2 on x86 (machine default), USB keyboard+tablet on machines
+    // without PS/2 (aarch64/riscv64/loongarch64/arm); "usb" forces USB input; "ps2" adds nothing.
+    let usb_input = match meta.input.trim() {
+        "usb" => true,
+        "ps2" | "none" => false,
+        _ => !is_x86 && matches!(arch, "aarch64" | "riscv64" | "loongarch64" | "arm"),
+    };
     // CD-ROM (plain ISO path field). x86 guests get an IDE/ATAPI drive (Win7 has no xHCI driver).
     let cdrom_needs_xhci = meta.cdrom.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some() && !is_x86;
     if cdrom_needs_xhci || !usb_devs.is_empty() || usb_input {
@@ -627,11 +631,21 @@ mod tests {
         m.serial = true;
         let s = build_argv(&p, &m, &c).unwrap().join(" ");
         assert!(s.contains(&format!("-serial file:{}", p.logs().join("aa11bb44-serial.log").display())), "{s}");
-        // x86 keeps PS/2: no extra USB input devices
+        // input dropdown: ps2 adds nothing on non-x86; usb forces USB input on x86
+        m.serial_mode = "off".into();
+        m.input = "ps2".into();
+        let s = build_argv(&p, &m, &c).unwrap().join(" ");
+        assert!(!s.contains("usb-kbd") && !s.contains("qemu-xhci"), "{s}");
+        m.input = "auto".into();
+        // x86 keeps PS/2: no extra USB input devices by default
         let mut x = VmMeta::new_default("aa11bb45".into(), "x".into(), "x86_64".into());
         let cx = ctx(&p, &x.id, false);
         let sx = build_argv(&p, &x, &cx).unwrap().join(" ");
         assert!(!sx.contains("usb-kbd"), "{sx}");
+        x.input = "usb".into();
+        let sx = build_argv(&p, &x, &cx).unwrap().join(" ");
+        assert!(sx.contains("usb-kbd,bus=xhci.0") && sx.contains("usb-tablet,bus=xhci.0"), "{sx}");
+        x.input = "auto".into();
         x.serial_mode = "window".into();
         let sx = build_argv(&p, &x, &cx).unwrap().join(" ");
         assert!(sx.contains("-serial vc"), "{sx}");
