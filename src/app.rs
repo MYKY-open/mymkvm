@@ -998,6 +998,9 @@ impl App {
                                 }
                             }
                         });
+                        if !matches!(d.arch.as_str(), "x86_64" | "i386") {
+                            ui.small("TCG emulation (no KVM for this arch): 1-2 vCPUs recommended; CPU-bound work is ~10x+ slower than native");
+                        }
                         ui.end_row();
 
                         ui.label("Firmware");

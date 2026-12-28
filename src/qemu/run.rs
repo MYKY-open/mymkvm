@@ -201,7 +201,9 @@ pub fn build_argv(paths: &Paths, meta: &VmMeta, ctx: &RunCtx) -> Result<Vec<Stri
         meta.machine.trim().to_string()
     };
     a.extend(["-machine".to_string(), machine]);
-    a.extend(["-accel".to_string(), if kvm { "kvm".into() } else { "tcg".into() }]);
+    // TCG guests (non-x86): give the translation-block cache more room than the 128 MiB
+    // default (less TB cache thrashing/retranslation for big guest workloads).
+    a.extend(["-accel".to_string(), if kvm { "kvm".into() } else { "tcg,tb-size=512".into() }]);
     let cpu = if meta.cpu.trim().is_empty() {
         vm::default_cpu(arch, kvm).to_string()
     } else {
@@ -519,8 +521,8 @@ mod tests {
         assert!(s.contains("if=pflash,format=raw,unit=0,readonly=on"));
         assert!(s.contains("efivars.fd"), "vars copy expected: {s}");
         assert!(s.contains("-cpu max"));
-        // kvm only applies to x86 host guests
-        assert!(s.contains("-accel tcg"));
+        // kvm only applies to x86 host guests; TCG gets a larger TB cache
+        assert!(s.contains("-accel tcg,tb-size=512"), "{s}");
         let _ = std::fs::remove_dir_all(&d);
     }
 
