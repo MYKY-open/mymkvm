@@ -2189,9 +2189,7 @@ impl App {
                         close = true;
                     }
                     ui.add_space(4.0);
-                    if ui.button("decide later (keep chunked)").clicked() {
-                        close = true;
-                    }
+                    ui.small("Choose one to continue — the mode cannot be changed later.");
                 });
             if close {
                 self.ask_pool_mode = false;
