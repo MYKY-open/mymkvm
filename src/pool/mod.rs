@@ -147,25 +147,27 @@ pub struct PoolStats {
     pub shared_bytes: u64,
     /// Compressed bytes of objects referenced by exactly one VM.
     pub exclusive_bytes: u64,
-    /// Per-VM attribution (chart data).
-    pub per_vm: Vec<VmUsage>,
+    /// Per-disk attribution (chart data).
+    pub per_disk: Vec<DiskUsage>,
 }
 
 /// One row of the per-VM pool usage chart.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct VmUsage {
-    pub vmid: String,
+pub struct DiskUsage {
+    pub disk_id: String,
     pub name: String,
-    /// logical guest disk size (pool disks)
+    /// logical disk size (map size)
     pub logical: u64,
-    /// sum of extent bytes in this VM's live maps (with repeated references)
+    /// sum of extent bytes through this disk's live map (with repeated references)
     pub referenced_raw: u64,
-    /// unique uncompressed object bytes this VM references (live + snapshot maps)
+    /// unique uncompressed object bytes this disk references (live map + snapshot maps)
     pub unique_raw: u64,
-    /// compressed pool bytes attributed to this VM (exclusive full + shared split)
+    /// compressed pool bytes attributed to this disk (exclusive full + shared split)
     pub physical: u64,
-    pub disks: u64,
+    pub extents: u64,
     pub snapshots: u64,
+    /// attachments, e.g. "windows 10:disk0", "vm-c:disk0 (ro)"
+    pub attached_by: Vec<String>,
 }
 
 impl PoolStats {
@@ -856,41 +858,33 @@ impl Pool {
             }
         };
         let mut refs: HashMap<RefKey, (u64, Vec<u32>)> = HashMap::new();
-        let mut per: Vec<VmUsage> = vms.iter().map(|m| VmUsage { vmid: m.id.clone(), name: m.name.clone(), ..Default::default() }).collect();
-        // disk id -> VM indices attaching it
-        let mut attach: HashMap<String, Vec<u32>> = HashMap::new();
-        for (vi, m) in vms.iter().enumerate() {
+        let disks = self.list_disks();
+        let mut per: Vec<DiskUsage> = disks
+            .iter()
+            .map(|d| DiskUsage { disk_id: d.id.clone(), name: d.name.clone(), ..Default::default() })
+            .collect();
+        let idx_of = |id: &str| disks.iter().position(|d| d.id == id);
+        // attachments per disk: "<vm name>:disk<i>" (+ " (ro)")
+        for m in &vms {
             for i in Pool::pool_disks(m) {
                 if let Ok(id) = self.vm_disk_id(m, i) {
-                    let v = attach.entry(id).or_default();
-                    if !v.contains(&(vi as u32)) {
-                        v.push(vi as u32);
+                    if let Some(pi) = idx_of(&id) {
+                        per[pi].attached_by.push(format!("{}:disk{i}{}", m.name, if m.disks[i].readonly { " (ro)" } else { "" }));
                     }
                 }
             }
         }
-        for pd in &self.list_disks() {
-            let users = attach.get(&pd.id).cloned().unwrap_or_default();
+        for (pi, pd) in disks.iter().enumerate() {
             if let Ok(map) = self.load_disk_map(&pd.id) {
+                per[pi].logical = map.size;
+                per[pi].extents = map.extents.len() as u64;
                 st.logical += map.size;
-                for &vi in &users {
-                    if let Some(u) = per.get_mut(vi as usize) {
-                        u.disks += 1;
-                        u.logical += map.size;
-                    }
-                }
                 for e in &map.extents {
+                    per[pi].referenced_raw += e.len;
                     st.referenced_raw_bytes += e.len;
-                    for &vi in &users {
-                        if let Some(u) = per.get_mut(vi as usize) {
-                            u.referenced_raw += e.len;
-                        }
-                    }
                     let ent = refs.entry(key_of(e)).or_insert((e.len, Vec::new()));
-                    for &vi in &users {
-                        if !ent.1.contains(&vi) {
-                            ent.1.push(vi);
-                        }
+                    if !ent.1.contains(&(pi as u32)) {
+                        ent.1.push(pi as u32);
                     }
                 }
             }
@@ -898,20 +892,33 @@ impl Pool {
                 st.delta_bytes += fs::metadata(&p).map(|md| md.len()).unwrap_or(0);
             }
         }
-        for (vi, m) in vms.iter().enumerate() {
+        // snapshots pin objects; attribute them to the pool disk they were taken of
+        for m in &vms {
             if let Ok(rd) = fs::read_dir(self.snapshots_dir(&m.id)) {
                 for de in rd.flatten() {
-                    per[vi].snapshots += 1;
+                    let snap_disk_ids: Vec<Option<String>> = vm::load_meta(&de.path().join("meta"))
+                        .map(|sm| sm.disks.iter().map(|d| if d.kind == DiskKind::Pool { Some(d.disk.clone()) } else { None }).collect())
+                        .unwrap_or_default();
                     if let Ok(files) = fs::read_dir(de.path()) {
                         for fe in files.flatten() {
                             let n = fe.file_name();
                             let n = n.to_string_lossy();
-                            if n.starts_with("disk") && n.ends_with(".map") {
-                                if let Ok(map) = DiskMap::read_file(&fe.path()) {
-                                    for e in &map.extents {
-                                        let ent = refs.entry(key_of(e)).or_insert((e.len, Vec::new()));
-                                        if !ent.1.contains(&(vi as u32)) {
-                                            ent.1.push(vi as u32);
+                            if !(n.starts_with("disk") && n.ends_with(".map")) {
+                                continue;
+                            }
+                            let d_idx: Option<usize> = n[4..n.len() - 4].parse().ok();
+                            let owner: Option<usize> = d_idx
+                                .and_then(|di| snap_disk_ids.get(di).cloned().flatten())
+                                .and_then(|id| idx_of(&id));
+                            if let Some(oi) = owner {
+                                per[oi].snapshots += 1;
+                            }
+                            if let Ok(map) = DiskMap::read_file(&fe.path()) {
+                                for e in &map.extents {
+                                    let ent = refs.entry(key_of(e)).or_insert((e.len, Vec::new()));
+                                    if let Some(oi) = owner {
+                                        if !ent.1.contains(&(oi as u32)) {
+                                            ent.1.push(oi as u32);
                                         }
                                     }
                                 }
@@ -921,13 +928,13 @@ impl Pool {
                 }
             }
         }
-        // attribution: exclusive -> owner, shared -> split (remainder to first)
+        // attribution: exclusive -> the disk, shared -> split (remainder to first)
         for (k, (raw, users)) in &refs {
             let logical = logical_by_key.get(k).copied().unwrap_or(*raw);
             st.unique_raw_bytes += logical;
             let sz = sizes.get(k).copied().unwrap_or(0);
-            for &vi in users {
-                if let Some(u) = per.get_mut(vi as usize) {
+            for &pi in users {
+                if let Some(u) = per.get_mut(pi as usize) {
                     u.unique_raw += logical;
                 }
             }
@@ -942,8 +949,8 @@ impl Pool {
                 st.shared_bytes += sz;
                 let share = sz / n as u64;
                 let rem = sz % n as u64;
-                for (idx, &vi) in users.iter().enumerate() {
-                    if let Some(u) = per.get_mut(vi as usize) {
+                for (idx, &pi) in users.iter().enumerate() {
+                    if let Some(u) = per.get_mut(pi as usize) {
                         u.physical += share + if idx == 0 { rem } else { 0 };
                     }
                 }
@@ -959,7 +966,7 @@ impl Pool {
         }
         st.physical = st.objects_bytes + st.delta_bytes;
         st.live_raw_bytes = st.unique_raw_bytes;
-        st.per_vm = per;
+        st.per_disk = per;
         Ok(st)
     }
 

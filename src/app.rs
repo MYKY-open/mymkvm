@@ -1578,7 +1578,7 @@ impl App {
             ui.small("skipped automatically while another VM is running");
         });
         ui.separator();
-        ui.strong("Pool usage per VM");
+        ui.strong("Pool usage per disk");
         {
             const COLORS: [egui::Color32; 8] = [
                 egui::Color32::from_rgb(86, 156, 214),
@@ -1590,37 +1590,39 @@ impl App {
                 egui::Color32::from_rgb(200, 200, 100),
                 egui::Color32::from_rgb(150, 150, 160),
             ];
-            let max_phys = st.per_vm.iter().map(|v| v.physical).max().unwrap_or(0).max(1);
-            if st.per_vm.is_empty() {
-                ui.small("no VMs");
+            let max_phys = st.per_disk.iter().map(|d| d.physical).max().unwrap_or(0).max(1);
+            if st.per_disk.is_empty() {
+                ui.small("no pool disks");
             }
-            for (i, v) in st.per_vm.iter().enumerate() {
+            for (i, d) in st.per_disk.iter().enumerate() {
                 ui.horizontal(|ui| {
                     ui.add_sized(
-                        [190.0, 18.0],
-                        egui::Label::new(format!("{}  ({})", v.name, v.vmid)).truncate(),
+                        [220.0, 18.0],
+                        egui::Label::new(format!("{}  ({})", d.name, d.disk_id)).truncate(),
                     );
-                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(340.0, 14.0), egui::Sense::hover());
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(310.0, 14.0), egui::Sense::hover());
                     let painter = ui.painter_at(rect);
                     painter.rect_filled(rect, 2.0, egui::Color32::from_rgb(36, 36, 42));
-                    let frac = (v.physical as f64 / max_phys as f64).clamp(0.0, 1.0) as f32;
-                    if v.physical > 0 {
+                    let frac = (d.physical as f64 / max_phys as f64).clamp(0.0, 1.0) as f32;
+                    if d.physical > 0 {
                         let fill = egui::Rect::from_min_size(
                             rect.min,
                             egui::vec2((rect.width() * frac).max(2.0), rect.height()),
                         );
                         painter.rect_filled(fill, 2.0, COLORS[i % COLORS.len()]);
                     }
+                    let users = if d.attached_by.is_empty() { "unattached".to_string() } else { d.attached_by.join(", ") };
                     resp.on_hover_text(format!(
-                        "pool bytes (attributed): {}\nunique raw: {}\nthrough map (with repeats): {}\nlogical disk: {}\n{} disk(s), {} snapshot(s)",
-                        fmt_bytes(v.physical),
-                        fmt_bytes(v.unique_raw),
-                        fmt_bytes(v.referenced_raw),
-                        fmt_bytes(v.logical),
-                        v.disks,
-                        v.snapshots
+                        "pool bytes (attributed): {}\nunique raw: {}\nthrough map (with repeats): {}\nlogical disk: {}\n{} extents, {} snapshot(s)\nattached: {}",
+                        fmt_bytes(d.physical),
+                        fmt_bytes(d.unique_raw),
+                        fmt_bytes(d.referenced_raw),
+                        fmt_bytes(d.logical),
+                        d.extents,
+                        d.snapshots,
+                        users
                     ));
-                    ui.small(format!("{} pool · {} logical", fmt_bytes(v.physical), fmt_bytes(v.logical)));
+                    ui.small(format!("{} pool · {} logical · {}", fmt_bytes(d.physical), fmt_bytes(d.logical), users));
                 });
             }
             ui.add_space(6.0);

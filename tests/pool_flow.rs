@@ -871,8 +871,8 @@ fn auto_gc_respects_threshold_busy_and_disabled() {
 #[test]
 fn stats_breakdown_and_dedup_accounting() {
     let (_p, pool) = setup("statsbd");
-    let _m1 = mkvm(&pool, "aaaa0020", 16);
-    let _m2 = mkvm(&pool, "aaaa0021", 16);
+    let m1 = mkvm(&pool, "aaaa0020", 16);
+    let m2 = mkvm(&pool, "aaaa0021", 16);
     let shared = pattern(2 << 20, 5);
     let only1 = vec![0xABu8; 1 << 20]; // highly compressible -> tests compression_ratio too
     for (vm, extra) in [("aaaa0020", Some(&only1[..])), ("aaaa0021", None)] {
@@ -894,13 +894,21 @@ fn stats_breakdown_and_dedup_accounting() {
     assert!(st.exclusive_bytes > 0, "exclusive objects expected");
     assert!(st.dedup_ratio() > 1.0, "dedup ratio {}", st.dedup_ratio());
     assert!(st.compression_ratio() > 1.05, "compression {}", st.compression_ratio());
-    let vm1 = st.per_vm.iter().find(|v| v.vmid == "aaaa0020").unwrap();
-    let vm2 = st.per_vm.iter().find(|v| v.vmid == "aaaa0021").unwrap();
-    assert_eq!(vm1.logical, 16 << 20);
-    assert!(vm1.physical > vm2.physical, "vm1 {} should exceed vm2 {}", vm1.physical, vm2.physical);
-    // attribution adds up exactly: exclusive + shared split across VMs
-    let sum: u64 = st.per_vm.iter().map(|v| v.physical).sum();
+    let d1 = st.per_disk.iter().find(|d| d.disk_id == m1.disks[0].disk).unwrap();
+    let d2 = st.per_disk.iter().find(|d| d.disk_id == m2.disks[0].disk).unwrap();
+    assert_eq!(d1.logical, 16 << 20);
+    assert_eq!(d1.extents, st.per_disk.iter().find(|d| d.disk_id == m1.disks[0].disk).unwrap().extents);
+    assert_eq!(d1.attached_by.len(), 1, "one VM attaches it: {:?}", d1.attached_by);
+    assert!(d1.physical > d2.physical, "disk1 {} should exceed disk2 {}", d1.physical, d2.physical);
+    // attribution adds up exactly: exclusive + shared split across disks
+    let sum: u64 = st.per_disk.iter().map(|d| d.physical).sum();
     assert_eq!(sum, st.exclusive_bytes + st.shared_bytes, "attribution must add up");
+    // unattached disks are still attributed (not dead)
+    let _d_un = pool.create_disk("spare", 4).unwrap();
+    let st2 = pool.stats().unwrap();
+    let du = st2.per_disk.iter().find(|d| d.name == "spare").unwrap();
+    assert!(du.attached_by.is_empty(), "unattached disk listed with no attachments");
+    assert_eq!(du.logical, 4 << 20);
 }
 
 // ---------- flat pool mode (append-only segments, no dedup, ~1x writes) ----------
